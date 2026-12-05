@@ -168,5 +168,10 @@ def build_pdf(data: dict, out_path: str):
     doc.build(story)
 
 
-def process(pdf_path: str, out_path: str | None = None) -> str:
-    out_path = out_path or re.sub(r"\.pdf$", "", pdf_path, flags=re.I) + "_essay.pdf"
+def process(pdf_path, out_path=None):
+    if out_path is None:
+        base = re.sub(r"\.pdf$", "", pdf_path, flags=re.I)
+        out_path = base + "_essay.pdf"
+    data = extract(pdf_path)
+    build_pdf(data, out_path)
+    return out_path
