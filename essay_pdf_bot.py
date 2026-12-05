@@ -169,4 +169,4 @@ def build_pdf(data: dict, out_path: str):
 
 
 def process(pdf_path: str, out_path: str | None = None) -> str:
-    out_path = out_path or re.sub(r"\.pd
+    out_path = out_path or re.sub(r"\.pdf$", "", pdf_path, flags=re.I) + "_essay.pdf"
