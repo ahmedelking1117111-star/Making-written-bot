@@ -8,7 +8,7 @@ Install:  pip install google-genai reportlab python-telegram-bot
 Env vars: GEMINI_API_KEY, TELEGRAM_TOKEN (only for bot mode)
 
 CLI:  python essay_pdf_bot.py lecture.pdf            -> lecture_essay.pdf
-Bot:  python essay_pdf_bot.py                        -> send a PDF to the bot
+Bot:  python essay_pdf_bot.py --bot                  -> send a PDF to the bot
 """
 import json, os, re, sys
 from xml.sax.saxutils import escape
@@ -168,10 +168,47 @@ def build_pdf(data: dict, out_path: str):
     doc.build(story)
 
 
-def process(pdf_path, out_path=None):
-    if out_path is None:
-        base = re.sub(r"\.pdf$", "", pdf_path, flags=re.I)
-        out_path = base + "_essay.pdf"
-    data = extract(pdf_path)
-    build_pdf(data, out_path)
+def process(pdf_path: str, out_path: str | None = None) -> str:
+    out_path = out_path or re.sub(r"\.pdf$", "", pdf_path, flags=re.I) + "_essay.pdf"
+    build_pdf(extract(pdf_path), out_path)
     return out_path
+
+
+# --------------------------------------------------------------- Telegram
+def run_bot():
+    from telegram import Update
+    from telegram.ext import (Application, CommandHandler, ContextTypes,
+                              MessageHandler, filters)
+
+    async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        await u.message.reply_text("Send me a lecture PDF (with your notes) "
+                                   "and I'll send back the essay-questions PDF.")
+
+    async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        doc = u.message.document
+        if not doc.file_name.lower().endswith(".pdf"):
+            return await u.message.reply_text("Please send a PDF.")
+        msg = await u.message.reply_text("Working on it...")
+        src = f"/tmp/{doc.file_unique_id}.pdf"
+        await (await doc.get_file()).download_to_drive(src)
+        try:
+            out = process(src, f"/tmp/{doc.file_unique_id}_essay.pdf")
+            with open(out, "rb") as f:
+                await u.message.reply_document(
+                    f, filename=re.sub(r"\.pdf$", "", doc.file_name, flags=re.I)
+                    + "_essay.pdf")
+            await msg.delete()
+        except Exception as ex:
+            await msg.edit_text(f"Failed: {ex}")
+
+    app = Application.builder().token(os.environ["TELEGRAM_TOKEN"]).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and "--bot" not in sys.argv:
+        print(process(sys.argv[1]))
+    else:
+        run_bot()
