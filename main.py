@@ -6,8 +6,10 @@ Lecture PDF (with your highlights / notes / doctor's remarks)
 
 Env vars (required): GEMINI_API_KEY, TELEGRAM_TOKEN
 Env vars (optional):
-  ALLOWED_USERS  comma separated Telegram user IDs allowed to use the bot
-                 (HIGHLY recommended, otherwise anyone can spend your quota)
+  ALLOWED_USERS  comma separated Telegram usernames (or numeric IDs) with
+                 UNLIMITED use, e.g.  ahmed_k,@friend_name
+                 Everyone else gets DAILY_LIMIT tries per day.
+  DAILY_LIMIT    tries per day for users not in ALLOWED_USERS (default 3)
   GEMINI_MODELS  comma separated model list (overrides the default list)
   CACHE_DIR      where answers are cached (default: cache)
   PORT           starts a tiny health server for container hosts
@@ -24,6 +26,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from xml.sax.saxutils import escape
 
@@ -62,6 +65,7 @@ DELAY_BETWEEN_MODELS = 5
 RETRIES_PER_MODEL = 2
 RETRY_BACKOFF = 8  # seconds, multiplied by the attempt number
 
+DEFAULT_DAILY_LIMIT = 3   # tries per day for users not in ALLOWED_USERS
 MAX_FILE_MB = 20          # Telegram bots cannot download more than this
 MAX_OUTPUT_TOKENS = 20000
 MAX_MNEMONICS = 9
@@ -422,6 +426,76 @@ def process(pdf_path, out_path=None, extra="", status=None):
     return out_path
 
 
+# ------------------------------------------------------------- quota
+def _daily_limit() -> int:
+    try:
+        return max(0, int(os.environ.get("DAILY_LIMIT", DEFAULT_DAILY_LIMIT)))
+    except ValueError:
+        return DEFAULT_DAILY_LIMIT
+
+
+def _today() -> str:
+    """Today's date in Egypt time (falls back to UTC)."""
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("Africa/Cairo"))
+    except Exception:
+        now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%d")
+
+
+def _usage_path() -> str:
+    d = os.environ.get("CACHE_DIR", "cache")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "usage.json")
+
+
+def _usage_load() -> dict:
+    today = _today()
+    try:
+        with open(_usage_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("date") == today:
+            return data
+    except Exception:
+        pass
+    return {"date": today, "users": {}}
+
+
+def _usage_save(data: dict):
+    try:
+        with open(_usage_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        logger.warning("Usage write failed: %s", e)
+
+
+def quota_take(user_id: int):
+    """Use one try. Returns (allowed, tries_left_after)."""
+    limit = _daily_limit()
+    data = _usage_load()
+    used = int(data["users"].get(str(user_id), 0))
+    if used >= limit:
+        return False, 0
+    data["users"][str(user_id)] = used + 1
+    _usage_save(data)
+    return True, limit - used - 1
+
+
+def quota_refund(user_id: int):
+    """Give the try back (used when the job failed)."""
+    data = _usage_load()
+    used = int(data["users"].get(str(user_id), 0))
+    if used > 0:
+        data["users"][str(user_id)] = used - 1
+        _usage_save(data)
+
+
+def quota_left(user_id: int) -> int:
+    used = int(_usage_load()["users"].get(str(user_id), 0))
+    return max(0, _daily_limit() - used)
+
+
 def _start_optional_health_server():
     port_str = os.environ.get("PORT", "").strip()
     if not port_str:
@@ -443,9 +517,19 @@ def _start_optional_health_server():
     logger.info("Health server listening on port %s", port)
 
 
-def _allowed_ids() -> set:
+def _allowed_users():
+    """Return (ids, usernames) from ALLOWED_USERS. Names are lowercase."""
     raw = os.environ.get("ALLOWED_USERS", "")
-    return {int(x) for x in re.findall(r"\d+", raw)}
+    ids, names = set(), set()
+    for tok in re.split(r"[,\s;]+", raw):
+        tok = tok.strip().lstrip("@").replace("https://t.me/", "")
+        if not tok:
+            continue
+        if tok.isdigit():
+            ids.add(int(tok))
+        else:
+            names.add(tok.lower())
+    return ids, names
 
 
 # --------------------------------------------------------------- Telegram
@@ -469,33 +553,41 @@ def run_bot():
     if not token:
         raise RuntimeError("TELEGRAM_TOKEN is missing or empty!")
 
-    allowed = _allowed_ids()
-    if not allowed:
-        logger.warning("ALLOWED_USERS is empty: ANYONE can use this bot "
-                       "and spend your Gemini quota!")
+    allowed_ids, allowed_names = _allowed_users()
+    if not (allowed_ids or allowed_names):
+        logger.warning("ALLOWED_USERS is empty: EVERYONE (including you) is "
+                       "limited to %s tries per day.", _daily_limit())
     _start_optional_health_server()
     job_lock = asyncio.Semaphore(1)  # one lecture at a time
 
-    def is_ok(u: Update) -> bool:
-        uid = u.effective_user.id if u.effective_user else 0
-        return (not allowed) or uid in allowed
-
-    async def deny(u: Update):
-        await u.message.reply_text(
-            "Sorry, this bot is private. Your ID: "
-            f"{u.effective_user.id}")
+    def is_vip(u: Update) -> bool:
+        """True for users listed in ALLOWED_USERS (unlimited use)."""
+        user = u.effective_user
+        if not user:
+            return False
+        name = (user.username or "").lower()
+        return user.id in allowed_ids or (name and name in allowed_names)
 
     async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if not is_ok(u):
-            return await deny(u)
-        await u.message.reply_text(HELP)
+        text = HELP
+        if not is_vip(u):
+            text += (f"\n\nYou have {quota_left(u.effective_user.id)} of "
+                     f"{_daily_limit()} tries left today.")
+        await u.message.reply_text(text)
 
     async def my_id(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        await u.message.reply_text(f"Your Telegram ID: {u.effective_user.id}")
+        user = u.effective_user
+        uname = f"@{user.username}" if user.username else "(no username)"
+        extra = ("\nAccess: unlimited" if is_vip(u) else
+                 f"\nTries left today: {quota_left(user.id)}"
+                 f" of {_daily_limit()}")
+        await u.message.reply_text(
+            f"Your username: {uname}\nYour ID: {user.id}{extra}")
 
     async def models(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if not is_ok(u):
-            return await deny(u)
+        if not is_vip(u):
+            return await u.message.reply_text(
+                "This command is only for the bot owner.")
         try:
             client = genai.Client(
                 api_key=os.environ.get("GEMINI_API_KEY", "").strip())
@@ -505,8 +597,6 @@ def run_bot():
             await u.message.reply_text(f"Failed: {str(ex)[:300]}")
 
     async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if not is_ok(u):
-            return await deny(u)
         doc = u.message.document
         name = (doc.file_name or "") if doc else ""
         if not doc or not name.lower().endswith(".pdf"):
@@ -516,10 +606,23 @@ def run_bot():
                 f"File is larger than {MAX_FILE_MB} MB. Please compress it "
                 "or split it into parts.")
 
+        # daily limit for users who are not in ALLOWED_USERS
+        uid = u.effective_user.id
+        vip = is_vip(u)
+        left_note = ""
+        if not vip:
+            ok, left = quota_take(uid)
+            if not ok:
+                return await u.message.reply_text(
+                    f"You have used your {_daily_limit()} free tries for "
+                    "today. They reset at midnight (Cairo time). "
+                    "Please try again tomorrow.")
+            left_note = f"\n(Tries left today: {left})"
+
         queued = job_lock.locked()
         msg = await u.message.reply_text(
-            "Another file is being processed, you are in the queue..."
-            if queued else "Working on it...")
+            ("Another file is being processed, you are in the queue..."
+             if queued else "Working on it...") + left_note)
         loop = asyncio.get_running_loop()
 
         async def _edit(text):
@@ -534,6 +637,7 @@ def run_bot():
         src = f"/tmp/{doc.file_unique_id}.pdf"
         out = f"/tmp/{doc.file_unique_id}_essay.pdf"
         extra = u.message.caption or ""
+        failed = False
         try:
             async with job_lock:
                 await _edit("Downloading the file...")
@@ -546,9 +650,13 @@ def run_bot():
                 await u.message.reply_document(f, filename=out_name)
             await msg.delete()
         except Exception as ex:
+            failed = True
             logger.exception("Error processing PDF")
-            await _edit(f"Failed: {str(ex)[:400]}")
+            note = "" if vip else "\nThis try was not counted."
+            await _edit(f"Failed: {str(ex)[:400]}{note}")
         finally:
+            if failed and not vip:
+                quota_refund(uid)
             for p in (src, out):
                 if os.path.exists(p):
                     try:
@@ -557,8 +665,7 @@ def run_bot():
                         pass
 
     async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if is_ok(u):
-            await u.message.reply_text("Please send a PDF file.\n\n" + HELP)
+        await u.message.reply_text("Please send a PDF file.\n\n" + HELP)
 
     async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
         logger.error("Unhandled error: %s", context.error)
