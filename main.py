@@ -886,6 +886,17 @@ def tables_for_subject(subject, lectures, status=None):
     return tables
 
 
+TABLE_THEMES = (   # (header, first column, alternate row), one per lecture
+    ("#1F3864", "#E8EEF8", "#F3F6FC"),   # navy
+    ("#0F766E", "#E0F2F1", "#F0FAF9"),   # teal
+    ("#6B2FA0", "#EFE5F8", "#F8F3FC"),   # purple
+    ("#2E7D32", "#E3F2E4", "#F2F9F2"),   # green
+    ("#C2410C", "#FDE9DC", "#FEF5EE"),   # orange
+    ("#9F1239", "#FBE4EA", "#FDF1F4"),   # crimson
+    ("#0369A1", "#DDF0FA", "#EFF8FD"),   # sky blue
+    ("#854D0E", "#F6ECD2", "#FBF6E8"),   # brown
+)
+
 def build_tables_pdf(subject, tables, path):
     """Landscape A4 PDF: one subject, tables grouped by lecture."""
     title = _clean(f"{subject} - Summary Tables")
@@ -923,10 +934,15 @@ def build_tables_pdf(subject, tables, path):
              Paragraph(f"{len(tables)} tables, {total} rows. "
                        "<font color='#F5A800'>[!]</font> = highlighted or "
                        "stressed by the doctor.", S["legend"])]
-    last = None
+    last, theme_i = None, -1
     for t in tables:
+        if theme_i < 0 or (t["lecture"] and t["lecture"] != last):
+            theme_i += 1
+        hdr, colbg, altbg = TABLE_THEMES[theme_i % len(TABLE_THEMES)]
+        hdr_c = colors.HexColor(hdr)
         if t["lecture"] and t["lecture"] != last:
-            story.append(Paragraph(_fmt(t["lecture"]), S["sec"]))
+            story.append(Paragraph(_fmt(t["lecture"]), ParagraphStyle(
+                "lec", parent=S["sec"], textColor=hdr_c)))
             last = t["lecture"]
         story.append(Paragraph(_fmt(t["title"]), tt))
         cols = t["columns"]
@@ -937,16 +953,17 @@ def build_tables_pdf(subject, tables, path):
         for r in t["rows"]:
             cells = list(r["cells"])
             mark = STAR if r.get("star") else ""
-            row = [Paragraph(mark + _fmt(cells[0]), tf)]
+            row = [Paragraph(mark + _fmt(cells[0]), ParagraphStyle(
+                "tfc", parent=tf, textColor=hdr_c))]
             row += [Paragraph(_fmt(x), tc) for x in cells[1:]]
             data.append(row)
         tb = Table(data, colWidths=widths, repeatRows=1)
         tb.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+            ("BACKGROUND", (0, 0), (-1, 0), hdr_c),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#B8C2D6")),
-            ("BACKGROUND", (0, 1), (0, -1), colors.HexColor("#E8EEF8")),
+            ("BACKGROUND", (0, 1), (0, -1), colors.HexColor(colbg)),
             ("ROWBACKGROUNDS", (1, 1), (-1, -1),
-             [colors.white, colors.HexColor("#FFF8DC")]),
+             [colors.white, colors.HexColor(altbg)]),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("TOPPADDING", (0, 0), (-1, -1), 3),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
