@@ -12,6 +12,9 @@ Env vars (optional):
   DAILY_LIMIT    tries per day for users not in ALLOWED_USERS (default 3)
   GEMINI_MODELS  comma separated model list (overrides the default list)
   CACHE_DIR      where answers are cached (default: cache)
+  BACKUP_CHAT_ID id of a PRIVATE Telegram group (the bot must be admin) where
+                 the bot keeps a pinned backup zip of all its data, and
+                 restores from it when the hosting wipes the files
   PORT           starts a tiny health server for container hosts
 
 Run:  python main.py              -> Telegram bot
@@ -19,6 +22,7 @@ Run:  python main.py              -> Telegram bot
 """
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -28,6 +32,7 @@ import secrets
 import sys
 import threading
 import time
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from xml.sax.saxutils import escape
@@ -243,6 +248,14 @@ def _cache_path(key: str) -> str:
     return os.path.join(d, key + ".json")
 
 
+def _atomic_dump(path: str, data):
+    """Write JSON safely: a crash in the middle never leaves a half file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
 def _cache_get(key: str):
     try:
         with open(_cache_path(key), "r", encoding="utf-8") as f:
@@ -253,8 +266,7 @@ def _cache_get(key: str):
 
 def _cache_put(key: str, data: dict):
     try:
-        with open(_cache_path(key), "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        _atomic_dump(_cache_path(key), data)
     except Exception as e:
         logger.warning("Cache write failed: %s", e)
 
@@ -687,8 +699,7 @@ def _usage_load() -> dict:
 
 def _usage_save(data: dict):
     try:
-        with open(_usage_path(), "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        _atomic_dump(_usage_path(), data)
     except Exception as e:
         logger.warning("Usage write failed: %s", e)
 
@@ -748,8 +759,7 @@ def _json_load(path, default):
 
 def _json_save(path, data):
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        _atomic_dump(path, data)
     except Exception as e:
         logger.warning("Write failed (%s): %s", path, e)
 
@@ -1345,6 +1355,252 @@ def share_join(uid, code):
     return added, skipped, ""
 
 
+# ------------------------------------------------ backup (survive wipes)
+# Layer 1 (automatic): a zip of the whole data folder is sent to a private
+#   Telegram group and pinned. If the host wipes the disk, the bot restores
+#   the pinned zip when it starts.
+# Layer 2 (manual): every user can get his own data file with /backup and
+#   bring it back with /restore.
+BACKUP_MAX_BYTES = 19 * 1024 * 1024   # bots can only DOWNLOAD up to 20 MB
+BACKUP_MIN_GAP = 600                  # seconds between automatic backups
+USER_ZIP_MAX = 15 * 1024 * 1024
+_HASH_JSON = re.compile(r"^[0-9a-f]{40}\.json$")   # Gemini cache files
+_BK = {"sig": None, "t": 0.0, "last_msg": None, "restore_failed": False}
+
+
+def _bk_lock():
+    # created lazily, inside the running event loop
+    if "lock" not in _BK:
+        _BK["lock"] = asyncio.Lock()
+    return _BK["lock"]
+
+
+def _backup_chat():
+    raw = os.environ.get("BACKUP_CHAT_ID", "").strip()
+    if not raw:
+        return None
+    return int(raw) if raw.lstrip("-").isdigit() else raw
+
+
+def _backup_files(skip_cache=False):
+    """[(full path, path inside the zip)] of everything worth saving."""
+    base = _store_dir()
+    out = []
+    for root, _, files in os.walk(base):
+        for fn in files:
+            if fn.endswith(".tmp") or fn == "usage.json":
+                continue
+            if skip_cache and _HASH_JSON.match(fn):
+                continue
+            p = os.path.join(root, fn)
+            out.append((p, os.path.relpath(p, base)))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def _has_data() -> bool:
+    return any(f.startswith("session_") for f in os.listdir(_store_dir()))
+
+
+def _store_signature() -> str:
+    """Changes whenever any saved file changes."""
+    h = hashlib.sha1()
+    for p, rel in _backup_files():
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        h.update(f"{rel}|{st.st_size}|{int(st.st_mtime)}".encode())
+    return h.hexdigest()
+
+
+def make_backup_zip() -> bytes:
+    """Zip of the data folder. If it is too big, the Gemini cache (which
+    can be rebuilt) is left out first."""
+    data = b""
+    for skip_cache in (False, True):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for p, rel in _backup_files(skip_cache):
+                try:
+                    z.write(p, rel)
+                except OSError:
+                    pass
+        data = buf.getvalue()
+        if len(data) <= BACKUP_MAX_BYTES:
+            break
+    return data
+
+
+def restore_zip_bytes(data: bytes) -> int:
+    """Unpack a backup into the data folder. Returns the file count."""
+    base = os.path.realpath(_store_dir())
+    n = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            target = os.path.realpath(os.path.join(base, info.filename))
+            if not target.startswith(base + os.sep):
+                continue          # never write outside the data folder
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as dst:
+                dst.write(src.read())
+            n += 1
+    return n
+
+
+async def backup_now(bot, force=False, min_gap=BACKUP_MIN_GAP) -> str:
+    """Send the zip to the backup group and pin it.
+    Returns 'ok', 'skipped' or a short error text. Never raises."""
+    chat = _backup_chat()
+    if chat is None:
+        return "BACKUP_CHAT_ID is not set"
+    if _BK["restore_failed"]:
+        return "restore failed at start, backups paused (fix it, restart)"
+    try:
+        async with _bk_lock():
+            if not _has_data():
+                return "skipped"   # never replace a good backup with nothing
+            sig = await asyncio.to_thread(_store_signature)
+            if not force and (sig == _BK["sig"]
+                              or time.time() - _BK["t"] < min_gap):
+                return "skipped"
+            try:
+                data = await asyncio.to_thread(make_backup_zip)
+                stamp = _now_cairo().strftime("%Y-%m-%d_%H-%M")
+                msg = await bot.send_document(
+                    chat, io.BytesIO(data), filename=f"backup_{stamp}.zip",
+                    caption=f"Backup {stamp} ({len(data) // 1024} KB)")
+                await bot.pin_chat_message(
+                    chat, msg.message_id, disable_notification=True)
+                old = _BK["last_msg"]
+                if old:
+                    try:
+                        await bot.unpin_chat_message(chat, message_id=old)
+                    except Exception:
+                        pass
+                _BK.update(sig=sig, t=time.time(), last_msg=msg.message_id)
+                logger.info("Backup sent (%s KB)", len(data) // 1024)
+                return "ok"
+            except Exception as e:
+                _BK["t"] = time.time()    # retry after the minimum gap
+                logger.warning("Backup failed: %s", e)
+                return str(e)[:200]
+    except Exception as e:
+        logger.warning("Backup error: %s", e)
+        return str(e)[:200]
+
+
+async def restore_if_empty(bot) -> str:
+    """At start-up: if the data folder is empty, restore the pinned zip.
+    Never raises."""
+    chat = _backup_chat()
+    if chat is None:
+        return "no backup group configured"
+    try:
+        if _has_data():
+            return "local data found, nothing to restore"
+        info = await bot.get_chat(chat)
+        pinned = info.pinned_message
+        if not pinned or not pinned.document:
+            return "no backup found yet (first run)"
+        tg_file = await pinned.document.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+        n = await asyncio.to_thread(restore_zip_bytes, data)
+        _BK["sig"] = await asyncio.to_thread(_store_signature)
+        _BK["last_msg"] = pinned.message_id
+        return f"restored {n} files from the pinned backup"
+    except Exception as e:
+        # do not let an empty folder overwrite the good backup later
+        _BK["restore_failed"] = True
+        logger.error("Restore failed: %s", e)
+        return f"restore FAILED: {str(e)[:200]}"
+
+
+# ---- per-user backup file (/backup, /restore)
+def user_backup_zip(uid) -> bytes:
+    buf = io.BytesIO()
+    plan = plans_load().get(str(uid))
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("meta.json", json.dumps({"version": 1,
+                                            "date": _today()}))
+        z.writestr("session.json", json.dumps(sess_load(uid)))
+        z.writestr("progress.json", json.dumps(progress_load(uid)))
+        if plan:
+            z.writestr("plan.json", json.dumps(plan))
+    return buf.getvalue()
+
+
+def _zip_json(z, name):
+    if name not in z.namelist():
+        return None
+    if z.getinfo(name).file_size > USER_ZIP_MAX:
+        raise ValueError("a file inside the zip is too big")
+    return json.loads(z.read(name).decode("utf-8"))
+
+
+def user_restore_zip(uid, data: bytes):
+    """Merge a /backup zip into this user's data (nothing is deleted).
+    Returns (lectures added, skipped, progress records, plan restored)."""
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        sessions = _zip_json(z, "session.json")
+        progress = _zip_json(z, "progress.json") or {}
+        plan = _zip_json(z, "plan.json")
+    if not isinstance(sessions, list):
+        raise ValueError("this is not a file made by /backup")
+
+    mine = sess_load(uid)
+    have = {l.get("name") for l in mine}
+    added = skipped = 0
+    for lec in sessions:
+        try:
+            name = str(lec["name"])[:100]
+            clean = _validate(lec["data"])   # same checks as new lectures
+        except Exception:
+            skipped += 1
+            continue
+        if name in have or len(mine) >= MAX_LECTURES:
+            skipped += 1
+            continue
+        mine.append({"name": name, "data": clean})
+        have.add(name)
+        added += 1
+    _json_save(_sess_path(uid), mine)
+
+    cur = progress_load(uid)
+    recs = 0
+    if isinstance(progress, dict):
+        for qid, rec in progress.items():
+            try:
+                rec = {"box": min(5, max(1, int(rec["box"]))),
+                       "seen": int(rec["seen"]), "miss": int(rec["miss"]),
+                       "due": str(rec["due"])[:10]}
+                datetime.strptime(rec["due"], "%Y-%m-%d")
+            except Exception:
+                continue
+            old = cur.get(str(qid))
+            if not old or old.get("seen", 0) < rec["seen"]:
+                cur[str(qid)] = rec
+                recs += 1
+        _json_save(_prog_path(uid), cur)
+
+    plan_ok = False
+    plans = plans_load()
+    if isinstance(plan, dict) and str(uid) not in plans:
+        try:
+            datetime.strptime(str(plan["exam"]), "%Y-%m-%d")
+            datetime.strptime(str(plan["start"]), "%Y-%m-%d")
+            plans[str(uid)] = {"exam": str(plan["exam"]),
+                               "start": str(plan["start"]),
+                               "last_sent": ""}
+            _json_save(_plans_path(), plans)
+            plan_ok = True
+        except Exception:
+            pass
+    return added, skipped, recs, plan_ok
+
+
 def _start_optional_health_server():
     port_str = os.environ.get("PORT", "").strip()
     if not port_str:
@@ -1389,7 +1645,8 @@ HELP = (
     "Collection:\n"
     "/merge - ONE PDF with all your lectures (nothing removed)\n"
     "/list - your lectures   /remove N   /clear\n"
-    "/share - code to share them   /join CODE - get a friend's\n\n"
+    "/share - code to share them   /join CODE - get a friend's\n"
+    "/backup - your data as a file   /restore - bring it back\n\n"
     "Revision:\n"
     "/last_hour - the must-know PDF for the night before\n"
     "/compare - all comparisons in tables\n"
@@ -1424,6 +1681,9 @@ def run_bot():
     if not (env_ids or env_names):
         logger.warning("ALLOWED_USERS is empty: EVERYONE (including you) is "
                        "limited to %s tries per day.", _daily_limit())
+    if _backup_chat() is None:
+        logger.warning("BACKUP_CHAT_ID is not set: data is NOT backed up "
+                       "outside the host.")
     _start_optional_health_server()
     job_lock = asyncio.Semaphore(1)  # one lecture at a time
 
@@ -1462,12 +1722,15 @@ def run_bot():
 
     async def my_id(u: Update, c: ContextTypes.DEFAULT_TYPE):
         user = u.effective_user
+        chat = u.effective_chat
         uname = f"@{user.username}" if user.username else "(no username)"
         access = ("\nAccess: unlimited" if is_vip(u) else
                   f"\nTries left today: {quota_left(user.id)}"
                   f" of {_daily_limit()}")
+        where = (f"\nChat ID: {chat.id}"
+                 if chat and chat.type != "private" else "")
         await u.message.reply_text(
-            f"Your username: {uname}\nYour ID: {user.id}{access}")
+            f"Your username: {uname}\nYour ID: {user.id}{access}{where}")
 
     async def models(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if not await owner_only(u):
@@ -1514,6 +1777,60 @@ def run_bot():
         lines += [f"  @{n}" for n in sorted(rt_names)]
         lines += [f"  {i}" for i in sorted(rt_ids)]
         await u.message.reply_text("\n".join(lines))
+
+    # ----------------------------------------------------------- backups
+    async def backup_all(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        """Owner: back up everything to the backup group right now."""
+        if not await owner_only(u):
+            return
+        res = await backup_now(c.bot, force=True)
+        await u.message.reply_text(
+            "Backup to the group: " + ("done." if res == "ok" else res))
+
+    async def user_backup(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        if not sess_load(uid):
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        data = await asyncio.to_thread(user_backup_zip, uid)
+        await u.message.reply_document(
+            io.BytesIO(data), filename=f"my_lectures_{_today()}.zip",
+            caption="Keep this file safe. To bring everything back (any "
+                    "time, even after a reset), send /restore and then "
+                    "this file.")
+
+    async def user_restore(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        c.user_data["restore"] = True
+        await u.message.reply_text(
+            "Send me the backup .zip file you got from /backup. "
+            "Nothing you have now will be deleted: lectures you already "
+            "have are kept, missing ones are added.")
+
+    async def on_zip(u: Update, c, doc):
+        uid = u.effective_user.id
+        if not c.user_data.get("restore"):
+            return await u.message.reply_text(
+                "To restore a backup, send /restore first, then the .zip "
+                "file. To make a lecture, send a PDF.")
+        if (doc.file_size or 0) > USER_ZIP_MAX:
+            return await u.message.reply_text("This file is too big.")
+        try:
+            tg_file = await doc.get_file()
+            data = bytes(await tg_file.download_as_bytearray())
+            added, skipped, recs, plan_ok = await asyncio.to_thread(
+                user_restore_zip, uid, data)
+        except Exception as ex:
+            logger.warning("User restore failed: %s", ex)
+            return await u.message.reply_text(
+                f"I could not read this backup: {str(ex)[:200]}")
+        c.user_data.pop("restore", None)
+        extra = " Your study plan came back too." if plan_ok else ""
+        await u.message.reply_text(
+            f"Restored: {added} lecture(s) added"
+            + (f", {skipped} skipped" if skipped else "")
+            + f", {recs} progress record(s).{extra}\n"
+            "/list to see them.")
+        await backup_now(c.bot, min_gap=30)
 
     # ----------------------------------------------------------- collection
     async def list_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -1941,6 +2258,8 @@ def run_bot():
     async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
         doc = u.message.document
         name = (doc.file_name or "") if doc else ""
+        if doc and name.lower().endswith(".zip"):
+            return await on_zip(u, c, doc)      # /restore flow
         if not doc or not name.lower().endswith(".pdf"):
             return await u.message.reply_text("Please send a PDF file.")
         if (doc.file_size or 0) > MAX_FILE_MB * 1024 * 1024:
@@ -1983,6 +2302,7 @@ def run_bot():
         if redo:
             extra = extra[redo.end():]
         failed = False
+        saved = False
         try:
             async with job_lock:
                 await _edit("Downloading the file...")
@@ -1998,6 +2318,7 @@ def run_bot():
             await msg.delete()
             size = sess_add(uid, base, data)
             stats_record(uid, True)
+            saved = size >= 0
             if size < 0:
                 await u.message.reply_text(
                     f"Your collection is full ({MAX_LECTURES}). "
@@ -2021,6 +2342,8 @@ def run_bot():
                         os.remove(p)
                     except OSError:
                         pass
+        if saved:
+            await backup_now(c.bot, min_gap=30)  # new lecture -> new backup
 
     async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if await _store_answer(u, c, ("text", u.message.text or "")):
@@ -2036,9 +2359,16 @@ def run_bot():
                 await send_due_reminders(app.bot)
             except Exception:
                 logger.exception("Reminder loop error")
+            try:
+                await backup_now(app.bot)   # only sends if something changed
+            except Exception:
+                logger.exception("Backup loop error")
             await asyncio.sleep(300)
 
     async def post_init(app):
+        # 1) if the host wiped the disk, bring the data back first
+        logger.info("Restore check: %s", await restore_if_empty(app.bot))
+        # 2) then start reminders + automatic backups
         app.bot_data["reminders"] = asyncio.create_task(reminder_loop(app))
 
     logger.info("Starting Telegram bot polling...")
@@ -2047,6 +2377,8 @@ def run_bot():
         ("start", start), ("help", start), ("id", my_id),
         ("models", models), ("stats", stats), ("allow", allow),
         ("disallow", disallow), ("allowed", allowed),
+        ("backup_all", backup_all), ("backup", user_backup),
+        ("restore", user_restore),
         ("list", list_cmd), ("remove", remove), ("clear", clear),
         ("merge", merge), ("anki", anki), ("quiz", quiz),
         ("quiz_star", quiz_star), ("weak", weak),
