@@ -115,7 +115,9 @@ Rules:
   the whole topic together in up to 8 lines. star=true only if that topic
   is highlighted or stressed.
 - Question style: "What's ...?", "Compare between ...", "Enumerate ...",
-  "Explain ...", "Write short notes on ...". Keep each question one line.
+  "Explain ...", "Write short notes on ...". Keep each question short and clear:
+  about one line, usually under 15-20 words; longer only when the question
+  really needs it (never shorten it so much that it loses meaning).
 - Answers: telegraphic, 1-4 lines, use " & " or " - " between points,
   bold nothing, no bullets. Comparisons: one line per side, e.g. "Emetic: ...".
 - Group questions under section headings that follow the lecture order.
@@ -395,15 +397,15 @@ LEGEND = ("<font color='#F5A800'>[!]</font> = highlighted or stressed by "
 
 
 def _styles():
-    base = dict(fontName="Helvetica-Bold", leading=17)
+    base = dict(fontName="Helvetica-Bold", leading=14.5)
     return {
         "title": ParagraphStyle("t", fontName="Helvetica-Bold", fontSize=20,
                                 textColor=NAVY, spaceAfter=10),
         "sec": ParagraphStyle("s", fontName="Helvetica-Bold", fontSize=16,
                               textColor=NAVY, spaceBefore=10, spaceAfter=6),
-        "q": ParagraphStyle("q", fontSize=12, leftIndent=22, spaceBefore=9,
-                            spaceAfter=3, **base),
-        "a": ParagraphStyle("a", fontSize=12, textColor=RED, spaceAfter=2,
+        "q": ParagraphStyle("q", fontSize=10.5, leftIndent=22, spaceBefore=7,
+                            spaceAfter=2, **base),
+        "a": ParagraphStyle("a", fontSize=10.5, textColor=RED, spaceAfter=2,
                             **base),
         "slide_t": ParagraphStyle("st", fontName="Helvetica-Bold",
                                   fontSize=20, leading=26,
