@@ -8,8 +8,12 @@ Env vars (required): GEMINI_API_KEY, TELEGRAM_TOKEN
 Env vars (optional):
   ALLOWED_USERS  comma separated Telegram usernames (or numeric IDs) with
                  UNLIMITED use, e.g.  ahmed_k,@friend_name
-                 Everyone else gets DAILY_LIMIT tries per day.
-  DAILY_LIMIT    tries per day for users not in ALLOWED_USERS (default 3)
+                 They are the owners: always unlimited.
+  LITE_DAILY_LIMIT        tries per day for users who are NOT registered
+                          (not in ALLOWED_USERS, not added with /allow);
+                          default 3.
+  REGISTERED_DAILY_LIMIT  tries per day for users added with /allow
+                          (owners excluded). Missing = unlimited.
   GEMINI_MODELS  comma separated model list (overrides the default list)
   CACHE_DIR      where answers are cached (default: cache)
   BACKUP_CHAT_ID id of a PRIVATE Telegram group (the bot must be admin) where
@@ -73,7 +77,7 @@ DELAY_BETWEEN_MODELS = 5
 RETRIES_PER_MODEL = 2
 RETRY_BACKOFF = 8  # seconds, multiplied by the attempt number
 
-DEFAULT_DAILY_LIMIT = 3   # PDF tries per day for users not in ALLOWED_USERS
+DEFAULT_LITE_LIMIT = 3    # PDF tries per day for lite (unregistered) users
 DEFAULT_AI_LIMIT = 5      # exam / ask tries per day for those users
 MAX_FILE_MB = 20          # Telegram bots cannot download more than this
 MAX_OUTPUT_TOKENS = 20000
@@ -1068,11 +1072,23 @@ def process(pdf_path, out_path=None, extra="", status=None):
 
 
 # ------------------------------------------------------------- quota
-def _daily_limit() -> int:
+def _lite_limit() -> int:
+    """Tries per day for lite users (not registered): LITE_DAILY_LIMIT."""
+    raw = os.environ.get("LITE_DAILY_LIMIT", "").strip()
     try:
-        return max(0, int(os.environ.get("DAILY_LIMIT", DEFAULT_DAILY_LIMIT)))
+        return max(0, int(raw)) if raw else DEFAULT_LITE_LIMIT
     except ValueError:
-        return DEFAULT_DAILY_LIMIT
+        return DEFAULT_LITE_LIMIT
+
+
+def _registered_limit():
+    """Tries per day for registered users (ALLOWED via /allow, not the
+    owner). None = unlimited (variable missing or not a number)."""
+    raw = os.environ.get("REGISTERED_DAILY_LIMIT", "").strip()
+    try:
+        return max(0, int(raw)) if raw else None
+    except ValueError:
+        return None
 
 
 def _now_cairo() -> datetime:
@@ -1124,7 +1140,7 @@ def _ai_limit() -> int:
 
 def quota_take(user_id, limit=None):
     """Use one try. Returns (allowed, tries_left_after)."""
-    limit = _daily_limit() if limit is None else limit
+    limit = _lite_limit() if limit is None else limit
     data = _usage_load()
     used = int(data["users"].get(str(user_id), 0))
     if used >= limit:
@@ -1144,7 +1160,7 @@ def quota_refund(user_id: int):
 
 
 def quota_left(user_id, limit=None) -> int:
-    limit = _daily_limit() if limit is None else limit
+    limit = _lite_limit() if limit is None else limit
     used = int(_usage_load()["users"].get(str(user_id), 0))
     return max(0, limit - used)
 
@@ -2443,7 +2459,7 @@ def run_bot():
     env_ids, env_names = _allowed_users()
     if not (env_ids or env_names):
         logger.warning("ALLOWED_USERS is empty: EVERYONE (including you) is "
-                       "limited to %s tries per day.", _daily_limit())
+                       "limited to %s tries per day.", _lite_limit())
     if _backup_chat() is None:
         logger.warning("BACKUP_CHAT_ID is not set: data is NOT backed up "
                        "outside the host.")
@@ -2506,9 +2522,13 @@ def run_bot():
         user = u.effective_user
         chat = u.effective_chat
         uname = f"@{user.username}" if user.username else "(no username)"
-        access = ("\nAccess: unlimited" if is_vip(u) else
-                  f"\nTries left today: {quota_left(user.id)}"
-                  f" of {_daily_limit()}")
+        if is_owner(u):
+            access = "\nAccess: unlimited"
+        else:
+            lim = _registered_limit() if is_vip(u) else _lite_limit()
+            access = ("\nAccess: unlimited" if lim is None else
+                      f"\nTries left today: {quota_left(user.id, lim)}"
+                      f" of {lim}")
         where = (f"\nChat ID: {chat.id}"
                  if chat and chat.type != "private" else "")
         await u.message.reply_text(
@@ -3399,17 +3419,21 @@ def run_bot():
                 f"File is larger than {max_mb} MB. Please compress it "
                 "or split it into parts.")
 
-        # daily limit for users who are not unlimited
+        # daily limit: owner unlimited, registered = REGISTERED_DAILY_LIMIT
+        # (none = unlimited), lite users = LITE_DAILY_LIMIT
         uid = u.effective_user.id
         vip = is_vip(u)
+        limit = None if is_owner(u) else (
+            _registered_limit() if vip else _lite_limit())
+        counted = limit is not None
         left_note = ""
-        if not vip:
-            ok, left = quota_take(uid)
+        if counted:
+            ok, left = quota_take(uid, limit)
             if not ok:
                 return await u.message.reply_text(
-                    f"You have used your {_daily_limit()} free tries for "
-                    "today. They reset at midnight (Cairo time). "
-                    "Please try again tomorrow.")
+                    f"You have used your {limit} "
+                    f"{'free ' if lite else ''}tries for today. They reset "
+                    "at midnight (Cairo time). Please try again tomorrow.")
             left_note = "" if lite else f"\n(Tries left today: {left})"
 
         queued = job_lock.locked()
@@ -3470,10 +3494,10 @@ def run_bot():
             failed = True
             stats_record(uid, False)
             logger.exception("Error processing PDF")
-            note = "" if vip else "\nThis try was not counted."
+            note = "\nThis try was not counted." if counted else ""
             await _edit(f"Failed: {str(ex)[:400]}{note}")
         finally:
-            if failed and not vip:
+            if failed and counted:
                 quota_refund(uid)
             for p in (src, out):
                 if os.path.exists(p):
