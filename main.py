@@ -782,7 +782,7 @@ HELP = (
     "/clear - empty the collection\n\n"
     "Revision:\n"
     "/quiz - random question, tap to see the answer\n"
-    "/quiz star - only the highlighted / doctor questions\n"
+    "/quiz_star - only the highlighted / doctor questions\n"
     "/anki - flashcards file for Anki\n\n"
     "Tips: write a caption under the PDF to give instructions, e.g. "
     "'only microbiology'. Start the caption with 'redo' to generate the "
@@ -981,8 +981,13 @@ def run_bot():
         return text, kb
 
     async def quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        await _send_quiz(u, "a")
+
+    async def quiz_star(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        await _send_quiz(u, "s")
+
+    async def _send_quiz(u: Update, flag):
         sessions = sess_load(u.effective_user.id)
-        flag = "s" if c.args and c.args[0].lower().startswith("star") else "a"
         text, kb = _question_view(sessions, flag)
         if not text:
             note = ("No highlighted questions yet." if flag == "s" and
@@ -1119,7 +1124,8 @@ def run_bot():
                     ("allow", allow), ("disallow", disallow),
                     ("allowed", allowed), ("list", list_cmd),
                     ("remove", remove), ("clear", clear),
-                    ("merge", merge), ("anki", anki), ("quiz", quiz)):
+                    ("merge", merge), ("anki", anki), ("quiz", quiz),
+                    ("quiz_star", quiz_star)):
         app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[an]\|"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
