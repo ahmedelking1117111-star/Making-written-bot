@@ -835,6 +835,55 @@ def sess_clear(uid):
     _json_save(_sess_path(uid), [])
 
 
+def _trash_path(uid) -> str:
+    return os.path.join(_store_dir(), f"trash_{int(uid)}.json")
+
+
+def trash_save(uid, picked):
+    """Remember the last removed lectures so /undo can bring them back.
+    picked = [(1-based position, lecture dict), ...]"""
+    _json_save(_trash_path(uid),
+               [{"i": i, "lec": lec} for i, lec in picked])
+
+
+def undo_restore(uid) -> list:
+    """Put the last removed lectures back. Returns their names."""
+    trash = _json_load(_trash_path(uid), [])
+    if not isinstance(trash, list) or not trash:
+        return []
+    items = sess_load(uid)
+    have = {it.get("name") for it in items}
+    back = []
+    for t in sorted(trash, key=lambda x: x.get("i", 0)):
+        lec = t.get("lec") or {}
+        if lec.get("name") in have or len(items) >= MAX_LECTURES:
+            continue
+        items.insert(min(max(int(t.get("i", 1)) - 1, 0), len(items)), lec)
+        have.add(lec.get("name"))
+        back.append(lec.get("data", {}).get("title") or lec.get("name"))
+    _json_save(_sess_path(uid), items)
+    _json_save(_trash_path(uid), [])
+    return back
+
+
+def search_notes(sessions, text, limit=8):
+    """Offline keyword search over every question and answer. No AI."""
+    words = [w for w in re.split(r"\s+", text.lower().strip()) if w]
+    hits = []
+    for n, lec in enumerate(sessions, start=1):
+        d = lec.get("data", {})
+        title = d.get("title") or lec.get("name", "")
+        for sec in d.get("sections", []):
+            for it in sec.get("items", []):
+                hay = f"{it.get('q', '')} {it.get('a', '')}".lower()
+                score = sum(1 for w in words if w in hay)
+                if score == len(words):
+                    hits.append((score + (1 if it.get("star") else 0),
+                                 n, title, it))
+    hits.sort(key=lambda x: -x[0])
+    return hits[:limit], len(hits)
+
+
 def count_questions(sessions) -> int:
     return sum(len(sec.get("items", []))
                for lec in sessions
@@ -845,7 +894,12 @@ def count_questions(sessions) -> int:
 def quiz_pool(sessions, flag="a"):
     """All (lecture, section, item) indexes. flag 's' = starred only."""
     pool = []
+    only = None
+    if isinstance(flag, str) and flag[:1] == "l" and flag[1:].isdigit():
+        only = int(flag[1:]) - 1        # "l3" = lecture number 3 only
     for li, lec in enumerate(sessions):
+        if only is not None and li != only:
+            continue
         for si, sec in enumerate(lec.get("data", {}).get("sections", [])):
             for ii, it in enumerate(sec.get("items", [])):
                 if flag == "s" and not it.get("star"):
@@ -935,8 +989,49 @@ def progress_load(uid) -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def _streak_path(uid) -> str:
+    return os.path.join(_store_dir(), f"streak_{int(uid)}.json")
+
+
+def streak_mark(uid, today=None):
+    """Count one answered question for today (kept for the last 60 days)."""
+    today = today or _today()
+    path = _streak_path(uid)
+    days = _json_load(path, {})
+    if not isinstance(days, dict):
+        days = {}
+    days[today] = int(days.get(today, 0)) + 1
+    for old in sorted(days)[:-60]:
+        days.pop(old, None)
+    _json_save(path, days)
+
+
+def streak_info(uid, today=None):
+    """(current streak in days, [(date, count) for the last 7 days])."""
+    today = today or _today()
+    days = _json_load(_streak_path(uid), {})
+    if not isinstance(days, dict):
+        days = {}
+    d0 = datetime.strptime(today, "%Y-%m-%d")
+    week = []
+    for k in range(6, -1, -1):
+        d = (d0 - timedelta(days=k)).strftime("%Y-%m-%d")
+        week.append((d, int(days.get(d, 0))))
+    # a streak survives until the end of today even if you have not studied yet
+    cur = d0 if days.get(today) else d0 - timedelta(days=1)
+    streak = 0
+    while days.get(cur.strftime("%Y-%m-%d")):
+        streak += 1
+        cur -= timedelta(days=1)
+    return streak, week
+
+
 def progress_record(uid, qid, knew, today=None):
     today = today or _today()
+    try:
+        streak_mark(uid, today)
+    except Exception:
+        pass  # a streak problem must never block studying
     prog = progress_load(uid)
     rec = prog.get(qid) or {"box": 1, "seen": 0, "miss": 0, "due": today}
     rec["seen"] += 1
@@ -1912,7 +2007,9 @@ HELP = (
     "it in your collection.\n\n"
     "Collection:\n"
     "/merge - ONE PDF with all your lectures (nothing removed)\n"
-    "/list - your lectures   /remove N   /clear\n"
+    "/list - your lectures   /remove N   /clear   /undo\n"
+    "/rename N title - rename a lecture\n"
+    "/search word - instant search in all your notes (no AI)\n"
     "/share - code to share them   /join CODE - get a friend's\n"
     "(Optional, no need to use them: /backup - your data as a file   "
     "/restore - bring it back)\n\n"
@@ -1920,6 +2017,8 @@ HELP = (
     "/last_hour - the must-know PDF for the night before\n"
     "/compare - all comparisons in tables\n"
     "/quiz - question, tap to see the answer (weak ones come back)\n"
+    "/quiz 3 - questions from lecture number 3 only\n"
+    "/today - your streak, today's count and what is due\n"
     "/quiz_star - only highlighted / doctor questions\n"
     "/weak - PDF of what you keep forgetting\n"
     "/exam 5 - mock exam, answer by text or voice, I grade it\n"
@@ -2206,19 +2305,110 @@ def run_bot():
             title = lec.get("data", {}).get("title") or lec.get("name")
             lines.append(f"{i}- {title} ({n} questions)")
         lines.append(f"\nTotal: {count_questions(sessions)} questions.")
-        lines.append("/merge to get one PDF.")
+        lines.append("/merge to get one PDF.   /remove N to delete one.")
         await u.message.reply_text("\n".join(lines))
 
     async def remove(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if not c.args or not c.args[0].isdigit():
-            return await u.message.reply_text("Usage: /remove 2")
-        name = sess_remove(u.effective_user.id, int(c.args[0]))
+        uid = u.effective_user.id
+        nums = [int(a) for a in (c.args or []) if a.isdigit()]
+        if not nums:
+            return await u.message.reply_text(
+                "Usage: /remove 2   (or several: /remove 2 5 7)\n"
+                "Use /list to see the numbers.")
+        sessions = sess_load(uid)
+        picked = sorted({n for n in nums if 1 <= n <= len(sessions)},
+                        reverse=True)
+        if not picked:
+            return await u.message.reply_text(
+                "No lecture with that number. Use /list.")
+        gone_qids = set()
+        removed = []
+        trash_save(uid, [(n, sessions[n - 1]) for n in picked])
+        for n in picked:  # highest first so numbers do not shift
+            lec = sessions[n - 1]
+            title = lec.get("data", {}).get("title") or lec.get("name")
+            for sec in lec.get("data", {}).get("sections", []):
+                for it in sec.get("items", []):
+                    gone_qids.add(qid_of(it))
+            if sess_remove(uid, n):
+                removed.append(f"{n}- {title}")
+        # drop study progress that belonged only to the removed lectures
+        left = {qid_of(it)
+                for lec in sess_load(uid)
+                for sec in lec.get("data", {}).get("sections", [])
+                for it in sec.get("items", [])}
+        prog = progress_load(uid)
+        dead = [q for q in gone_qids if q in prog and q not in left]
+        if dead:
+            for q in dead:
+                prog.pop(q, None)
+            _json_save(_prog_path(uid), prog)
         await u.message.reply_text(
-            f"Removed: {name}" if name else "No lecture with that number.")
+            "Removed:\n" + "\n".join(reversed(removed))
+            + "\n\nThe numbers changed - /list to see them.\n"
+            "Removed by mistake? /undo brings it back.")
 
     async def clear(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        sess_clear(u.effective_user.id)
-        await u.message.reply_text("Your collection is now empty.")
+        uid = u.effective_user.id
+        trash_save(uid, list(enumerate(sess_load(uid), start=1)))
+        sess_clear(uid)
+        await u.message.reply_text(
+            "Your collection is now empty.\n"
+            "Changed your mind? /undo brings everything back.")
+
+    async def undo(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        back = undo_restore(u.effective_user.id)
+        if not back:
+            return await u.message.reply_text("Nothing to undo.")
+        await u.message.reply_text(
+            f"Brought back {len(back)} lecture(s):\n"
+            + "\n".join(f"- {t}" for t in back) + "\n\n/list to see them.")
+
+    async def rename(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        args = c.args or []
+        if len(args) < 2 or not args[0].isdigit():
+            return await u.message.reply_text(
+                "Usage: /rename 2 New title\nUse /list to see the numbers.")
+        items = sess_load(uid)
+        n = int(args[0])
+        if not 1 <= n <= len(items):
+            return await u.message.reply_text(
+                "No lecture with that number. Use /list.")
+        new_title = " ".join(args[1:]).strip()[:120]
+        items[n - 1].setdefault("data", {})["title"] = new_title
+        _json_save(_sess_path(uid), items)
+        await u.message.reply_text(f"Renamed lecture {n}: {new_title}")
+
+    async def search(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        text = " ".join(c.args or []).strip()
+        if not text:
+            return await u.message.reply_text(
+                "Find a word in all your lectures (instant, no AI):\n"
+                "/search meningitis")
+        sessions = sess_load(u.effective_user.id)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        hits, total = search_notes(sessions, text)
+        if not hits:
+            return await u.message.reply_text(
+                f"Nothing found for: {text}\n"
+                "Try one word, or /ask for a full answer.")
+        out = [f"Found {total} note(s) for: {text}\n"]
+        for _, n, title, it in hits:
+            page = f", p.{it['page']}" if it.get("page") else ""
+            ans = str(it.get("a", "")).replace("\n", " ; ")
+            if len(ans) > 350:
+                ans = ans[:350].rstrip() + "..."
+            star = "* " if it.get("star") else ""
+            out.append(f"{star}[{n}- {title}{page}]\nQ: {it.get('q', '')}\n"
+                       f"A: {ans}\n")
+        if total > len(hits):
+            out.append(f"...and {total - len(hits)} more. Add another word "
+                       "to narrow it down.")
+        for part in split_message("\n".join(out)):
+            await u.message.reply_text(part)
 
     async def merge(u: Update, c: ContextTypes.DEFAULT_TYPE):
         uid = u.effective_user.id
@@ -2277,7 +2467,43 @@ def run_bot():
         return text, kb
 
     async def quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        args = c.args or []
+        if args and args[0].isdigit():     # /quiz 3 = only lecture 3
+            n = int(args[0])
+            total = len(sess_load(u.effective_user.id))
+            if not 1 <= n <= total:
+                return await u.message.reply_text(
+                    "No lecture with that number. Use /list.")
+            return await _send_quiz(u, f"l{n}")
         await _send_quiz(u, "a")
+
+    async def today_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        streak, week = streak_info(uid)
+        day = _today()
+        done = week[-1][1]
+        due = due_count(sessions, progress_load(uid), day)
+        top = max([n for _, n in week] + [1])
+        bars = "".join(" ▁▂▃▄▅▆▇█"[min(8, -(-n * 8 // top))] if n else "·"
+                       for _, n in week)
+        if streak:
+            line = f"Streak: {streak} day(s) in a row"
+        else:
+            line = "No streak yet - answer one question to start it"
+        lines = [line,
+                 f"Answered today: {done}",
+                 f"Last 7 days: {bars}  ({sum(n for _, n in week)} total)",
+                 f"Due for review now: {due}", ""]
+        if due:
+            lines.append("/quiz - the due ones come first.")
+        else:
+            lines.append("Nothing due. /quiz to learn new questions, or "
+                         "/quiz 3 for lecture 3 only.")
+        await u.message.reply_text("\n".join(lines))
 
     async def quiz_star(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await _send_quiz(u, "s")
@@ -2363,7 +2589,7 @@ def run_bot():
             if os.path.exists(out):
                 os.remove(out)
 
-    # ----------------------------------------------- AI limits (non-owners)
+# ----------------------------------------------- AI limits (non-owners)
     AI_LIMIT_MSG = ("You reached today's limit for this feature. "
                     "It resets at midnight (Cairo time).")
 
@@ -2747,6 +2973,8 @@ def run_bot():
         ("backup_all", backup_all), ("backup", user_backup),
         ("restore", user_restore),
         ("list", list_cmd), ("remove", remove), ("clear", clear),
+        ("undo", undo), ("rename", rename), ("search", search),
+        ("today", today_cmd),
         ("merge", merge), ("anki", anki), ("quiz", quiz),
         ("quiz_star", quiz_star), ("weak", weak),
         ("exam", exam), ("exam_star", exam_star),
