@@ -81,6 +81,40 @@ MAX_MNEMONICS = 9
 MAX_KEY_POINTS = 6
 MAX_EXTRA_CHARS = 300     # length of the caption instructions
 
+# Lite mode: users who are not in ALLOWED_USERS and not added with /allow.
+# They only get "send a PDF -> short Q&A PDF", nothing else.
+LITE_MAX_MB = 5           # biggest PDF a lite user can send
+LITE_MAX_TOKENS = 3500    # short answers = very few tokens
+LITE_HINT = "Send a file to convert it into questions."
+
+# Bottom keyboard for registered users (owner + /allow list). Each row is a
+# list of (button label, command name). Edit labels/rows freely: the label is
+# exactly what the button sends, the command name must exist in `commands`.
+KEYBOARD_ROWS = (
+    (("\U0001F4DA المحاضرات", "list"), ("\U0001F4C4 ملخص PDF", "merge")),
+    (("\U0001F5C2 Anki", "anki"), ("\U0001F9E0 اختبار", "quiz")),
+    (("\U0001F4DD امتحان", "exam"), ("\u2B50 امتحان المهم", "exam_star")),
+    (("\u26A0\uFE0F نقاط الضعف", "weak"), ("\U0001F4CA التقدم", "progress")),
+    (("\U0001F19A مقارنات", "compare"),
+     ("\U0001F4CB جداول", "comparebytables")),
+    (("\u23F1 آخر ساعة", "last_hour"), ("\U0001F4C5 النهاردة", "today")),
+)
+OWNER_ROWS = (
+    (("\u2139\uFE0F الحالة", "status"),),
+)
+LITE_PROMPT = """Read the attached lecture PDF and write a SHORT Q&A revision
+sheet for it.
+
+Rules:
+- English only. Use ONLY information in the lecture. Plain ASCII only.
+- 8 to 12 questions in total, covering the main headings of the lecture.
+- Each question is one line. Each answer is 1 or 2 short lines.
+- Group the questions under 2 to 4 plain section headings.
+
+Return ONLY JSON:
+{"title": str,
+ "sections": [{"heading": str, "items": [{"q": str, "a": str}]}]}"""
+
 SKIP_WORDS = ("tts", "live", "image", "audio", "transcribe", "translate",
               "embedding", "robotics", "omni", "veo", "imagen")
 
@@ -305,7 +339,7 @@ def _get_client():
     return genai.Client(api_key=api_key)
 
 
-def _run_models(client, contents, config, parse, say=None):
+def _run_models(client, contents, config, parse, say=None, lite=False):
     """Try the models one after the other (with delays and retries) until
     one gives an answer that `parse` accepts. Returns parse(text)."""
     def tell(text):
@@ -318,6 +352,8 @@ def _run_models(client, contents, config, parse, say=None):
     now = time.time()
     models = [m for m in _model_candidates(client)
               if _DEAD_MODELS.get(m, 0) < now] or _model_candidates(client)
+    if lite:   # cheapest models first, the others stay as a fallback
+        models = sorted(models, key=lambda m: "lite" not in m)
     logger.info("Models to try: %s", models)
     last = None
 
@@ -387,6 +423,31 @@ def extract(pdf_path, extra="", status=None, refresh=False) -> dict:
     data = _run_models(client, [part, prompt], config, _parse_json, say)
     _cache_put(key, data)
     return data
+
+
+def extract_lite(pdf_path, status=None) -> dict:
+    """Very small and cheap version of extract() for lite users."""
+    with open(pdf_path, "rb") as f:
+        raw = f.read()
+    key = hashlib.sha256(raw + LITE_PROMPT.encode()).hexdigest()[:40]
+    cached = _cache_get(key)
+    if cached:
+        return cached
+    client = _get_client()
+    part = types.Part.from_bytes(data=raw, mime_type="application/pdf")
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        max_output_tokens=LITE_MAX_TOKENS)
+    data = _run_models(client, [part, LITE_PROMPT], config, _parse_json,
+                       status, lite=True)
+    _cache_put(key, data)
+    return data
+
+
+def process_lite(pdf_path, out_path, status=None):
+    data = extract_lite(pdf_path, status)
+    build_pdf(data, out_path)
+    return out_path, data
 
 
 # -------------------------------------------------------------------- PDF
@@ -2367,7 +2428,8 @@ HELP = (
 
 def run_bot():
     from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
-                          Update)
+                          KeyboardButton, ReplyKeyboardMarkup,
+                          ReplyKeyboardRemove, Update)
     from telegram.constants import ChatAction
     from telegram.ext import (Application, CallbackQueryHandler,
                               CommandHandler, ContextTypes, MessageHandler,
@@ -2430,11 +2492,14 @@ def run_bot():
 
     # ------------------------------------------------------ basic commands
     async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        text = HELP
-        if not is_vip(u):
-            text += (f"\n\nYou have {quota_left(u.effective_user.id)} of "
-                     f"{_daily_limit()} tries left today.")
-        await u.message.reply_text(text)
+        if not is_vip(u):       # also clears an old keyboard, if any
+            return await u.message.reply_text(
+                LITE_HINT, reply_markup=ReplyKeyboardRemove())
+        rows = KEYBOARD_ROWS + (OWNER_ROWS if is_owner(u) else ())
+        kb = ReplyKeyboardMarkup(
+            [[KeyboardButton(label) for label, _ in row] for row in rows],
+            resize_keyboard=True, is_persistent=True)
+        await u.message.reply_text(HELP, reply_markup=kb)
 
     async def my_id(u: Update, c: ContextTypes.DEFAULT_TYPE):
         user = u.effective_user
@@ -2621,7 +2686,7 @@ def run_bot():
             "/list to see them.")
         await backup_now(c.bot, min_gap=30)
 
- # ----------------------------------------------------------- collection
+    # ----------------------------------------------------------- collection
     async def list_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
         sessions = sess_load(u.effective_user.id)
         if not sessions:
@@ -2848,6 +2913,8 @@ def run_bot():
         await u.message.reply_text(text, reply_markup=kb)
 
     async def on_quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not is_vip(u):
+            return
         q = u.callback_query
         await q.answer()
         uid = q.from_user.id
@@ -3019,6 +3086,8 @@ def run_bot():
             await u.message.reply_text(part)
 
     async def on_voice(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not is_vip(u):
+            return await u.message.reply_text(LITE_HINT)
         exm = c.user_data.get("exam")
         if not exm or exm["idx"] >= len(exm["items"]):
             return await u.message.reply_text(
@@ -3311,13 +3380,15 @@ def run_bot():
             t.add_done_callback(_log_tasks.discard)
         doc = u.message.document
         name = (doc.file_name or "") if doc else ""
-        if doc and name.lower().endswith(".zip"):
+        lite = not is_vip(u)
+        if doc and name.lower().endswith(".zip") and not lite:
             return await on_zip(u, c, doc)      # /restore flow
         if not doc or not name.lower().endswith(".pdf"):
             return await u.message.reply_text("Please send a PDF file.")
-        if (doc.file_size or 0) > MAX_FILE_MB * 1024 * 1024:
+        max_mb = LITE_MAX_MB if lite else MAX_FILE_MB
+        if (doc.file_size or 0) > max_mb * 1024 * 1024:
             return await u.message.reply_text(
-                f"File is larger than {MAX_FILE_MB} MB. Please compress it "
+                f"File is larger than {max_mb} MB. Please compress it "
                 "or split it into parts.")
 
         # daily limit for users who are not unlimited
@@ -3331,7 +3402,7 @@ def run_bot():
                     f"You have used your {_daily_limit()} free tries for "
                     "today. They reset at midnight (Cairo time). "
                     "Please try again tomorrow.")
-            left_note = f"\n(Tries left today: {left})"
+            left_note = "" if lite else f"\n(Tries left today: {left})"
 
         queued = job_lock.locked()
         msg = await u.message.reply_text(
@@ -3362,13 +3433,20 @@ def run_bot():
                 tg_file = await doc.get_file()
                 await tg_file.download_to_drive(src)
                 await u.message.chat.send_action(ChatAction.TYPING)
-                _, data = await asyncio.to_thread(
-                    process_full, src, out, extra, status, bool(redo))
+                if lite:
+                    _, data = await asyncio.to_thread(
+                        process_lite, src, out, status)
+                else:
+                    _, data = await asyncio.to_thread(
+                        process_full, src, out, extra, status, bool(redo))
             base = re.sub(r"\.pdf$", "", name, flags=re.I)
             with open(out, "rb") as f:
                 await u.message.reply_document(
-                    f, filename=base + "_essay.pdf")
+                    f, filename=base + ("_qa.pdf" if lite else "_essay.pdf"))
             await msg.delete()
+            if lite:       # nothing is saved, no extra messages
+                stats_record(uid, True)
+                return
             size = sess_add(uid, base, data)
             stats_record(uid, True)
             saved = size >= 0
@@ -3398,7 +3476,21 @@ def run_bot():
         if saved:
             await backup_now(c.bot, min_gap=30)  # new lecture -> new backup
 
+    button_cmd = {label: cmd
+                  for row in KEYBOARD_ROWS + OWNER_ROWS for label, cmd in row}
+
+    async def on_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        """A keyboard button was tapped: run the matching command."""
+        if not is_vip(u):
+            return await u.message.reply_text(LITE_HINT)
+        fn = command_fn.get(button_cmd.get(u.message.text or ""))
+        if fn:
+            c.args = []
+            await fn(u, c)
+
     async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not is_vip(u):
+            return await u.message.reply_text(LITE_HINT)
         if await _store_answer(u, c, ("text", u.message.text or "")):
             return
         await u.message.reply_text("Please send a PDF file.\n\n" + HELP)
@@ -3451,11 +3543,24 @@ def run_bot():
         ("missed", missed), ("progress", progress_cmd),
         ("review", review_cmd), ("status", status_cmd),
     )
+    def _gated(fn):
+        async def wrapper(u: Update, c: ContextTypes.DEFAULT_TYPE):
+            if u.effective_user and not is_vip(u):
+                return          # lite users: no reply at all
+            return await fn(u, c)
+        return wrapper
+
+    command_fn = dict(commands)
     for cmd, fn in commands:
+        if cmd != "start":
+            fn = _gated(fn)
         app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[ank]\|"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
+    app.add_handler(MessageHandler(
+        filters.Regex("^(" + "|".join(re.escape(k) for k in button_cmd)
+                      + ")$"), on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     app.run_polling(drop_pending_updates=True)
