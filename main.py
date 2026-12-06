@@ -740,7 +740,7 @@ def quota_left(user_id, limit=None) -> int:
 
 
 # ------------------------------------------------- collection / stats / acl
-MAX_LECTURES = 40
+MAX_LECTURES = 100
 
 
 def _store_dir() -> str:
@@ -1646,7 +1646,8 @@ HELP = (
     "/merge - ONE PDF with all your lectures (nothing removed)\n"
     "/list - your lectures   /remove N   /clear\n"
     "/share - code to share them   /join CODE - get a friend's\n"
-    "/backup - your data as a file   /restore - bring it back\n\n"
+    "(Optional, no need to use them: /backup - your data as a file   "
+    "/restore - bring it back)\n\n"
     "Revision:\n"
     "/last_hour - the must-know PDF for the night before\n"
     "/compare - all comparisons in tables\n"
@@ -2372,7 +2373,8 @@ def run_bot():
         app.bot_data["reminders"] = asyncio.create_task(reminder_loop(app))
 
     logger.info("Starting Telegram bot polling...")
-    app = (Application.builder().token(token).post_init(post_init).build())
+    app = (Application.builder().token(token).post_init(post_init)
+           .concurrent_updates(True).build())
     commands = (
         ("start", start), ("help", start), ("id", my_id),
         ("models", models), ("stats", stats), ("allow", allow),
