@@ -24,10 +24,11 @@ import logging
 import os
 import random
 import re
+import secrets
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from xml.sax.saxutils import escape
 
@@ -66,7 +67,8 @@ DELAY_BETWEEN_MODELS = 5
 RETRIES_PER_MODEL = 2
 RETRY_BACKOFF = 8  # seconds, multiplied by the attempt number
 
-DEFAULT_DAILY_LIMIT = 3   # tries per day for users not in ALLOWED_USERS
+DEFAULT_DAILY_LIMIT = 3   # PDF tries per day for users not in ALLOWED_USERS
+DEFAULT_AI_LIMIT = 5      # exam / ask tries per day for those users
 MAX_FILE_MB = 20          # Telegram bots cannot download more than this
 MAX_OUTPUT_TOKENS = 20000
 MAX_MNEMONICS = 9
@@ -144,7 +146,18 @@ def _model_candidates(client) -> list:
     env = os.environ.get("GEMINI_MODELS", "").strip()
     if env:
         return [m.strip() for m in env.split(",") if m.strip()]
+    if _MODELS_CACHE["v"] and time.time() - _MODELS_CACHE["t"] < 3600:
+        return list(_MODELS_CACHE["v"])
+    result = _list_models(client)
+    _MODELS_CACHE.update(t=time.time(), v=result)
+    return list(result)
 
+
+_MODELS_CACHE = {"t": 0.0, "v": None}
+_DEAD_MODELS = {}  # models that answered 404: skipped for 6 hours
+
+
+def _list_models(client) -> list:
     available = None
     try:
         available = []
@@ -247,6 +260,61 @@ def _cache_put(key: str, data: dict):
 
 
 # ----------------------------------------------------------------- Gemini
+def _get_client():
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set.")
+    return genai.Client(api_key=api_key)
+
+
+def _run_models(client, contents, config, parse, say=None):
+    """Try the models one after the other (with delays and retries) until
+    one gives an answer that `parse` accepts. Returns parse(text)."""
+    def tell(text):
+        if say:
+            try:
+                say(text)
+            except Exception:
+                pass
+
+    now = time.time()
+    models = [m for m in _model_candidates(client)
+              if _DEAD_MODELS.get(m, 0) < now] or _model_candidates(client)
+    logger.info("Models to try: %s", models)
+    last = None
+
+    for i, model in enumerate(models):
+        if i > 0:
+            logger.info("Waiting %ss before next model...",
+                        DELAY_BETWEEN_MODELS)
+            time.sleep(DELAY_BETWEEN_MODELS)
+
+        for attempt in range(1, RETRIES_PER_MODEL + 1):
+            try:
+                logger.info("Trying %s (attempt %s)", model, attempt)
+                tell(f"Working with {model}...")
+                r = client.models.generate_content(
+                    model=model, contents=contents, config=config)
+                result = parse(r.text)
+                usage = getattr(r, "usage_metadata", None)
+                logger.info("Success with %s | usage: %s", model, usage)
+                return result
+            except Exception as e:
+                last = e
+                logger.warning("%s failed: %s", model, str(e)[:300])
+                if _is_temporary(e) and attempt < RETRIES_PER_MODEL:
+                    tell("Server is busy, retrying shortly...")
+                    time.sleep(RETRY_BACKOFF * attempt)
+                    continue
+                low = str(e).lower()
+                if "not_found" in low or "no longer available" in low \
+                        or " 404" in low or low.startswith("404"):
+                    _DEAD_MODELS[model] = time.time() + 6 * 3600
+                break  # permanent error -> next model
+
+    raise RuntimeError(f"All models failed. Last error: {str(last)[:300]}")
+
+
 def extract(pdf_path, extra="", status=None, refresh=False) -> dict:
     """Return the questions JSON. `status(text)` reports progress."""
     def say(text):
@@ -255,10 +323,6 @@ def extract(pdf_path, extra="", status=None, refresh=False) -> dict:
                 status(text)
             except Exception:
                 pass
-
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set.")
 
     with open(pdf_path, "rb") as f:
         raw = f.read()
@@ -277,43 +341,14 @@ def extract(pdf_path, extra="", status=None, refresh=False) -> dict:
         prompt += ("\n\nExtra instructions from the student (follow them, "
                    "but keep all rules above):\n" + extra)
 
-    client = genai.Client(api_key=api_key)
+    client = _get_client()
     part = types.Part.from_bytes(data=raw, mime_type="application/pdf")
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         max_output_tokens=MAX_OUTPUT_TOKENS)
-
-    models = _model_candidates(client)
-    logger.info("Models to try: %s", models)
-    last = None
-
-    for i, model in enumerate(models):
-        if i > 0:
-            logger.info("Waiting %ss before next model...",
-                        DELAY_BETWEEN_MODELS)
-            time.sleep(DELAY_BETWEEN_MODELS)
-
-        for attempt in range(1, RETRIES_PER_MODEL + 1):
-            try:
-                logger.info("Trying %s (attempt %s)", model, attempt)
-                say(f"Reading the lecture with {model}...")
-                r = client.models.generate_content(
-                    model=model, contents=[part, prompt], config=config)
-                data = _parse_json(r.text)
-                usage = getattr(r, "usage_metadata", None)
-                logger.info("Success with %s | usage: %s", model, usage)
-                _cache_put(key, data)
-                return data
-            except Exception as e:
-                last = e
-                logger.warning("%s failed: %s", model, str(e)[:300])
-                if _is_temporary(e) and attempt < RETRIES_PER_MODEL:
-                    say("Server is busy, retrying shortly...")
-                    time.sleep(RETRY_BACKOFF * attempt)
-                    continue
-                break  # permanent error -> next model
-
-    raise RuntimeError(f"All models failed. Last error: {str(last)[:300]}")
+    data = _run_models(client, [part, prompt], config, _parse_json, say)
+    _cache_put(key, data)
+    return data
 
 
 # -------------------------------------------------------------------- PDF
@@ -364,15 +399,8 @@ def _a_para(it, S):
     return Paragraph(_fmt(it.get("a", "")) + ref, S["a"])
 
 
-def _slide_flowables(data, S, width, merged):
-    mn_list = data.get("mnemonics", [])[:MAX_MNEMONICS]
-    kp = data.get("key_points", [])[:MAX_KEY_POINTS]
-    if not mn_list and not kp:
-        return []
-    head = "Quick Revision: Mnemonics &amp; Key Points"
-    if merged:
-        short = _fmt(str(data.get("title", ""))[:35])
-        head = f"Mnemonics &amp; Key Points - {short}"
+def _cards_flowables(head, mn_list, kp, S, width):
+    """Banner + mnemonic cards (3 columns) + key points."""
     banner = Table([[Paragraph(head, S["slide_t"])]], colWidths=[width])
     banner.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), NAVY),
@@ -412,20 +440,23 @@ def _slide_flowables(data, S, width, merged):
     return out
 
 
-def build_pdf_multi(datasets, out_path, doc_title=None):
-    """One PDF from one or many lectures. Nothing is removed or merged:
-    every question of every lecture is printed, in order."""
-    S = _styles()
+def _slide_flowables(data, S, width, merged):
+    mn_list = data.get("mnemonics", [])[:MAX_MNEMONICS]
+    kp = data.get("key_points", [])[:MAX_KEY_POINTS]
+    if not mn_list and not kp:
+        return []
+    head = "Quick Revision: Mnemonics &amp; Key Points"
+    if merged:
+        short = _fmt(str(data.get("title", ""))[:35])
+        head = f"Mnemonics &amp; Key Points - {short}"
+    return _cards_flowables(head, mn_list, kp, S, width)
+
+
+def _make_doc(out_path, title):
+    """A4 portrait pages for questions + one landscape template for slides."""
     pw, ph = A4
     lw, lh = landscape(A4)
     m = 1.6 * cm
-    merged = len(datasets) > 1
-    if doc_title:
-        title = _clean(doc_title)
-    elif merged:
-        title = "All Lectures - Essay Questions"
-    else:
-        title = _clean(datasets[0].get("title", "Essay Questions"))
     doc = BaseDocTemplate(
         out_path, pagesize=A4, title=title,
         leftMargin=m, rightMargin=m, topMargin=m, bottomMargin=m)
@@ -445,6 +476,23 @@ def build_pdf_multi(datasets, out_path, doc_title=None):
         PageTemplate("slide", [Frame(m, m, lw - 2 * m, lh - 2 * m, id="f2")],
                      pagesize=landscape(A4), onPage=decorate),
     ])
+    return doc
+
+
+def build_pdf_multi(datasets, out_path, doc_title=None):
+    """One PDF from one or many lectures. Nothing is removed or merged:
+    every question of every lecture is printed, in order."""
+    S = _styles()
+    lw = landscape(A4)[0]
+    m = 1.6 * cm
+    merged = len(datasets) > 1
+    if doc_title:
+        title = _clean(doc_title)
+    elif merged:
+        title = "All Lectures - Essay Questions"
+    else:
+        title = _clean(datasets[0].get("title", "Essay Questions"))
+    doc = _make_doc(out_path, title)
 
     marks = any(it.get("star") or it.get("page")
                 for d in datasets for sec in d.get("sections", [])
@@ -483,6 +531,86 @@ def build_pdf_multi(datasets, out_path, doc_title=None):
 
 def build_pdf(data: dict, out_path: str):
     build_pdf_multi([data], out_path)
+
+
+def build_sheet_pdf(title, groups, path, mnemonics=None, key_points=None):
+    """Generic revision sheet. groups = [(heading, [items])]. Optional
+    landscape page with mnemonic cards at the end."""
+    S = _styles()
+    title = _clean(title)
+    doc = _make_doc(path, title)
+    width = landscape(A4)[0] - 2 * 1.6 * cm
+    story = [Paragraph(_fmt(title), S["title"]),
+             Paragraph(LEGEND, S["legend"])]
+    for heading, items in groups:
+        story.append(Paragraph(_fmt(heading), S["sec"]))
+        for n, it in enumerate(items, start=1):
+            story.append(KeepTogether([_q_para(n, it, S), _a_para(it, S)]))
+    if mnemonics or key_points:
+        story += [NextPageTemplate("slide"), PageBreak()]
+        story += _cards_flowables("Mnemonics &amp; Key Points",
+                                  mnemonics or [], key_points or [],
+                                  S, width)
+    doc.build(story)
+
+
+COMPARE_RE = re.compile(
+    r"^\s*(compare|differentiate|distinguish|contrast)\b|\bvs\.?\b|"
+    r"difference between", re.I)
+
+
+def parse_sides(answer):
+    """'Emetic: x\nDiarrheal: y' -> [('Emetic','x'), ('Diarrheal','y')]."""
+    sides = []
+    for line in str(answer).split("\n"):
+        m = re.match(r"^\s*([^:]{1,40}):\s*(.+)$", line)
+        if m:
+            sides.append((m.group(1).strip(), m.group(2).strip()))
+    return sides
+
+
+def collect_comparisons(sessions):
+    out = []
+    for lec in sessions:
+        d = lec.get("data", {})
+        for sec in d.get("sections", []):
+            for it in sec.get("items", []):
+                if COMPARE_RE.search(it.get("q", "")):
+                    out.append((d.get("title", ""), it,
+                                parse_sides(it.get("a", ""))))
+    return out
+
+
+def build_compare_pdf(comps, path):
+    S = _styles()
+    doc = _make_doc(path, "Comparison Sheet")
+    width = A4[0] - 2 * 1.6 * cm
+    story = [Paragraph("Comparison Sheet", S["title"]),
+             Paragraph(f"{len(comps)} comparisons from all your lectures",
+                       S["legend"])]
+    last_title = None
+    for title, it, sides in comps:
+        if title != last_title:
+            story.append(Paragraph(_fmt(title), S["sec"]))
+            last_title = title
+        block = [Paragraph(_fmt(it.get("q", "")), S["q"])]
+        if len(sides) >= 2:
+            rows = [[Paragraph(f"<b>{_fmt(a)}</b>", S["cell_h"]),
+                     Paragraph(_fmt(b), S["cell_t"])] for a, b in sides]
+            t = Table(rows, colWidths=[width * 0.28, width * 0.72])
+            t.setStyle(TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.lightgrey),
+                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#E8EEF8")),
+                ("ROWBACKGROUNDS", (1, 0), (1, -1),
+                 [colors.white, colors.HexColor("#FFF8DC")]),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]))
+            block += [Spacer(1, 3), t]
+        else:
+            block.append(_a_para(it, S))
+        block.append(Spacer(1, 6))
+        story.append(KeepTogether(block))
+    doc.build(story)
 
 
 def build_anki_csv(sessions, path):
@@ -525,14 +653,18 @@ def _daily_limit() -> int:
         return DEFAULT_DAILY_LIMIT
 
 
-def _today() -> str:
-    """Today's date in Egypt time (falls back to UTC)."""
+def _now_cairo() -> datetime:
+    """Current time in Egypt (falls back to UTC)."""
     try:
         from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo("Africa/Cairo"))
+        return datetime.now(ZoneInfo("Africa/Cairo"))
     except Exception:
-        now = datetime.now(timezone.utc)
-    return now.strftime("%Y-%m-%d")
+        return datetime.now(timezone.utc)
+
+
+def _today() -> str:
+    """Today's date in Egypt time."""
+    return _now_cairo().strftime("%Y-%m-%d")
 
 
 def _usage_path() -> str:
@@ -561,9 +693,17 @@ def _usage_save(data: dict):
         logger.warning("Usage write failed: %s", e)
 
 
-def quota_take(user_id: int):
+def _ai_limit() -> int:
+    try:
+        return max(0, int(os.environ.get("AI_DAILY_LIMIT",
+                                         DEFAULT_AI_LIMIT)))
+    except ValueError:
+        return DEFAULT_AI_LIMIT
+
+
+def quota_take(user_id, limit=None):
     """Use one try. Returns (allowed, tries_left_after)."""
-    limit = _daily_limit()
+    limit = _daily_limit() if limit is None else limit
     data = _usage_load()
     used = int(data["users"].get(str(user_id), 0))
     if used >= limit:
@@ -582,9 +722,10 @@ def quota_refund(user_id: int):
         _usage_save(data)
 
 
-def quota_left(user_id: int) -> int:
+def quota_left(user_id, limit=None) -> int:
+    limit = _daily_limit() if limit is None else limit
     used = int(_usage_load()["users"].get(str(user_id), 0))
-    return max(0, _daily_limit() - used)
+    return max(0, limit - used)
 
 
 # ------------------------------------------------- collection / stats / acl
@@ -734,6 +875,476 @@ def rt_change(tok, add: bool) -> str:
     return str(val)
 
 
+# ------------------------------------------- spaced repetition (weak spots)
+INTERVALS = {1: 1, 2: 2, 3: 4, 4: 8, 5: 16}  # days until the next review
+
+
+def qid_of(item) -> str:
+    q = str(item.get("q", "")).strip().lower().encode()
+    return hashlib.sha1(q).hexdigest()[:10]
+
+
+def _prog_path(uid) -> str:
+    return os.path.join(_store_dir(), f"progress_{int(uid)}.json")
+
+
+def progress_load(uid) -> dict:
+    d = _json_load(_prog_path(uid), {})
+    return d if isinstance(d, dict) else {}
+
+
+def progress_record(uid, qid, knew, today=None):
+    today = today or _today()
+    prog = progress_load(uid)
+    rec = prog.get(qid) or {"box": 1, "seen": 0, "miss": 0, "due": today}
+    rec["seen"] += 1
+    if knew:
+        rec["box"] = min(5, rec["box"] + 1)
+    else:
+        rec["box"] = 1
+        rec["miss"] += 1
+    due = datetime.strptime(today, "%Y-%m-%d") + timedelta(
+        days=INTERVALS[rec["box"]])
+    rec["due"] = due.strftime("%Y-%m-%d")
+    prog[qid] = rec
+    _json_save(_prog_path(uid), prog)
+
+
+def item_weight(rec, today) -> float:
+    """How much we want to ask this question now."""
+    if not rec:
+        return 3.0                      # never seen
+    if rec.get("due", today) <= today:
+        return 5.0 if rec.get("box", 1) <= 1 else 2.5   # due for review
+    return 0.3                          # learned recently
+
+
+def quiz_pick(sessions, flag, progress, today=None, rng=random):
+    """Pick one (lecture, section, item) index, favouring weak/due ones."""
+    today = today or _today()
+    pool = quiz_pool(sessions, flag)
+    if not pool:
+        return None
+    weights = []
+    for li, si, ii in pool:
+        it = sessions[li]["data"]["sections"][si]["items"][ii]
+        weights.append(item_weight(progress.get(qid_of(it)), today))
+    return rng.choices(pool, weights=weights, k=1)[0]
+
+
+def weighted_sample(sessions, flag, progress, n, today=None, rng=random):
+    """n different questions, favouring weak/due ones."""
+    today = today or _today()
+    pool = quiz_pool(sessions, flag)
+    picks = []
+    weights = []
+    for li, si, ii in pool:
+        it = sessions[li]["data"]["sections"][si]["items"][ii]
+        weights.append(item_weight(progress.get(qid_of(it)), today))
+    while pool and len(picks) < n:
+        k = rng.choices(range(len(pool)), weights=weights, k=1)[0]
+        picks.append(pool.pop(k))
+        weights.pop(k)
+    return picks
+
+
+def weak_groups(sessions, progress):
+    """[(lecture title, [items])] for questions you keep forgetting."""
+    groups = []
+    for lec in sessions:
+        d = lec.get("data", {})
+        items = []
+        for sec in d.get("sections", []):
+            for it in sec.get("items", []):
+                rec = progress.get(qid_of(it))
+                if rec and rec.get("seen", 0) > 0 and rec.get("box", 1) <= 2:
+                    items.append(it)
+        if items:
+            groups.append((d.get("title") or lec.get("name", ""), items))
+    return groups
+
+
+def progress_summary(sessions, progress):
+    """(total, new, learning, known)"""
+    total = new = learning = known = 0
+    for li, si, ii in quiz_pool(sessions, "a"):
+        it = sessions[li]["data"]["sections"][si]["items"][ii]
+        rec = progress.get(qid_of(it))
+        total += 1
+        if not rec:
+            new += 1
+        elif rec.get("box", 1) >= 4:
+            known += 1
+        else:
+            learning += 1
+    return total, new, learning, known
+
+
+# ------------------------------------------------------ /ask (search notes)
+_STOP = set("the and for with what whats are was were how why when which "
+            "that this from have has had does did not you your can will "
+            "about into than then them they their there".split())
+
+
+def _tokens(text) -> set:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", str(text).lower())
+            if w not in _STOP}
+
+
+def retrieve(sessions, question, top=40, max_chars=60000):
+    """Most relevant notes for the question: [(title, item)].
+    If nothing matches (e.g. Arabic question) falls back to the starred
+    notes first, then the rest, up to max_chars."""
+    qt = _tokens(question)
+    scored, everything = [], []
+    for lec in sessions:
+        d = lec.get("data", {})
+        title = d.get("title") or lec.get("name", "")
+        for sec in d.get("sections", []):
+            for it in sec.get("items", []):
+                text = f"{it.get('q', '')} {it.get('a', '')}"
+                score = len(qt & _tokens(text))
+                everything.append((title, it))
+                if score:
+                    scored.append((score, title, it))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return [(t, it) for _, t, it in scored[:top]]
+    everything.sort(key=lambda x: not x[1].get("star"))
+    out, size = [], 0
+    for title, it in everything:
+        size += len(it.get("q", "")) + len(it.get("a", ""))
+        if size > max_chars:
+            break
+        out.append((title, it))
+    return out
+
+
+ASK_PROMPT = """You are a study assistant for a medical student. Answer the
+question using ONLY the notes below (exam notes made from the student's
+lectures). Rules:
+- If the notes do not contain the answer, say exactly: "Not covered in your
+  lectures." and stop. Do not use outside knowledge.
+- Answer in the language of the question (keep medical terms in English).
+- Be short and exam-ready. End with the sources, like: (Neisseria, p.12).
+
+NOTES:
+{notes}
+
+QUESTION: {question}"""
+
+
+def format_notes(hits) -> str:
+    lines = []
+    for title, it in hits:
+        page = f", p.{it['page']}" if it.get("page") else ""
+        lines.append(f"[{title}{page}] Q: {it.get('q', '')} "
+                     f"A: {str(it.get('a', '')).replace(chr(10), ' ; ')}")
+    return "\n".join(lines)
+
+
+def ask_gemini(question, hits, status=None) -> str:
+    client = _get_client()
+    prompt = ASK_PROMPT.format(notes=format_notes(hits),
+                               question=question[:500])
+    config = types.GenerateContentConfig(max_output_tokens=2000)
+
+    def parse(text):
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Empty answer")
+        return text
+
+    return _run_models(client, [prompt], config, parse, status)
+
+
+# ---------------------------------------------------------- mock exam
+GRADE_PROMPT = """You are a fair medical examiner. For every item you get an
+exam question, the model answer, and the student's answer (typed text or an
+audio recording, Arabic or English - transcribe audio first).
+Grade each student answer from 0 to 10 against the model answer: give marks
+for every key point that is present (different wording is fine). List the key
+points the student missed (short, English). Use ONLY the model answer; do not
+add outside facts. If there is no answer, the score is 0.
+Return ONLY JSON:
+{"results": [{"n": int, "score": int, "heard": str, "missed": [str],
+              "comment": str}]}
+"heard" = a short transcript or summary (max 150 chars) of what the student
+said; "comment" = one short line."""
+
+
+def _parse_grades(text, count):
+    data = json.loads(re.sub(r"^```(?:json)?|```$", "",
+                             (text or "").strip()).strip())
+    res = {}
+    for r in data.get("results", []):
+        try:
+            n = int(r.get("n"))
+            score = max(0, min(10, int(r.get("score"))))
+        except (TypeError, ValueError):
+            continue
+        res[n] = {"score": score,
+                  "heard": str(r.get("heard", ""))[:200],
+                  "missed": [str(x) for x in (r.get("missed") or [])][:6],
+                  "comment": str(r.get("comment", ""))[:200]}
+    if not res:
+        raise ValueError("No grades returned")
+    return [res.get(i + 1, {"score": 0, "heard": "", "missed": [],
+                            "comment": "Not graded"})
+            for i in range(count)]
+
+
+def grade_exam(items, answers, status=None):
+    """items = [(title, item)], answers = [None | ("text", s) |
+    ("audio", bytes, mime)]. Returns one grade dict per item."""
+    client = _get_client()
+    contents = [GRADE_PROMPT]
+    for i, ((title, it), ans) in enumerate(zip(items, answers), start=1):
+        contents.append(f"\n--- Item {i} ---\nQuestion: {it['q']}\n"
+                        f"Model answer: {it['a']}\nStudent answer:")
+        if ans is None:
+            contents.append("[no answer]")
+        elif ans[0] == "text":
+            contents.append(str(ans[1])[:3000])
+        else:
+            contents.append(types.Part.from_bytes(data=ans[1],
+                                                  mime_type=ans[2]))
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json", max_output_tokens=6000)
+    return _run_models(client, contents, config,
+                       lambda t: _parse_grades(t, len(items)), status)
+
+
+def exam_report(items, grades) -> str:
+    total = sum(g["score"] for g in grades)
+    maximum = 10 * len(items)
+    pct = round(100 * total / maximum) if maximum else 0
+    lines = [f"Mock exam result: {total}/{maximum} ({pct}%)\n"]
+    for i, ((title, it), g) in enumerate(zip(items, grades), start=1):
+        lines.append(f"{i}) {g['score']}/10 - {it['q']}")
+        if g["missed"]:
+            lines.append("   Missed: " + "; ".join(g["missed"]))
+        if g["comment"]:
+            lines.append("   " + g["comment"])
+        lines.append("")
+    lines.append("Weak answers will come up more often in /quiz. "
+                 "See them all with /weak.")
+    return "\n".join(lines)
+
+
+def split_message(text, limit=3800):
+    """Split a long text at line breaks to fit Telegram's message limit."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit and cur:
+            parts.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
+# ------------------------------------------------------ study plan (/plan)
+def parse_exam_date(text, today):
+    """'2026-12-20', '20/12', '20-12-2026' or just '10' (days from now)."""
+    t = (text or "").strip()
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    try:
+        if m:
+            return date(int(m[1]), int(m[2]), int(m[3]))
+        m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}))?", t)
+        if m:
+            year = int(m[3]) if m[3] else today.year
+            d = date(year, int(m[2]), int(m[1]))
+            if not m[3] and d < today:
+                d = date(year + 1, int(m[2]), int(m[1]))
+            return d
+        if re.fullmatch(r"\d{1,3}", t):
+            return today + timedelta(days=int(t))
+    except ValueError:
+        return None
+    return None
+
+
+def plan_slices(n, days):
+    """Split n lectures over `days` days as evenly as possible."""
+    days = max(1, days)
+    base, extra = divmod(n, days)
+    out, start = [], 0
+    for d in range(days):
+        size = base + (1 if d < extra else 0)
+        out.append((start, start + size))
+        start += size
+    return out
+
+
+def _lec_line(lec) -> str:
+    d = lec.get("data", {})
+    return (f"- {d.get('title') or lec.get('name', '')} "
+            f"({count_questions([lec])} questions)")
+
+
+def plan_day_text(plan, sessions, today):
+    """What to do today. plan = {'exam': 'YYYY-MM-DD', 'start': '...'}"""
+    exam = datetime.strptime(plan["exam"], "%Y-%m-%d").date()
+    start = datetime.strptime(plan["start"], "%Y-%m-%d").date()
+    left = (exam - today).days
+    if left < 0:
+        return "Your exam date has passed. Use /plan to set a new one."
+    if left == 0:
+        return ("Exam day! Last look: /last_hour and /quiz_star.\n"
+                "Good luck!")
+    if left == 1:
+        return ("Final review day (exam tomorrow):\n"
+                "- /last_hour - the most important points\n"
+                "- /quiz_star - highlighted questions\n"
+                "- /weak - what you keep forgetting\n"
+                "Then sleep well.")
+    study_days = max(1, (exam - start).days - 1)
+    k = min(max(0, (today - start).days), study_days - 1)
+    a, b = plan_slices(len(sessions), study_days)[k]
+    head = f"Study day {k + 1} of {study_days} ({left} days to the exam)"
+    if a == b:
+        body = "No new lecture today: review with /quiz and /weak."
+    else:
+        body = "Today's lectures:\n" + "\n".join(
+            _lec_line(l) for l in sessions[a:b])
+        body += "\n\nThen 10 minutes of /quiz."
+    return f"{head}\n{body}"
+
+
+def plan_schedule_text(plan, sessions):
+    exam = datetime.strptime(plan["exam"], "%Y-%m-%d").date()
+    start = datetime.strptime(plan["start"], "%Y-%m-%d").date()
+    study_days = max(0, (exam - start).days - 1)
+    lines = [f"Exam: {exam.strftime('%a %d %b %Y')}\n"]
+    if study_days and sessions:
+        for k, (a, b) in enumerate(plan_slices(len(sessions), study_days)):
+            day = start + timedelta(days=k)
+            names = ", ".join(
+                (l.get("data", {}).get("title") or l.get("name", ""))
+                for l in sessions[a:b]) or "review (/quiz, /weak)"
+            lines.append(f"{day.strftime('%a %d %b')}: {names}")
+    elif not sessions:
+        lines.append("Send me your lectures and the schedule will fill in.")
+    if study_days or (exam - start).days == 1:
+        final = exam - timedelta(days=1)
+        lines.append(f"{final.strftime('%a %d %b')}: final review "
+                     "(/last_hour, /quiz_star, /weak)")
+    lines.append("\nI will remind you every day at 9:00 (Cairo time). "
+                 "/plan_off to stop.")
+    return "\n".join(lines)
+
+
+def _plans_path() -> str:
+    return os.path.join(_store_dir(), "plans.json")
+
+
+def plans_load() -> dict:
+    d = _json_load(_plans_path(), {})
+    return d if isinstance(d, dict) else {}
+
+
+def plan_set(uid, exam: date, start: date):
+    plans = plans_load()
+    plans[str(uid)] = {"exam": exam.isoformat(), "start": start.isoformat(),
+                       "last_sent": ""}
+    _json_save(_plans_path(), plans)
+
+
+def plan_off(uid) -> bool:
+    plans = plans_load()
+    had = plans.pop(str(uid), None) is not None
+    _json_save(_plans_path(), plans)
+    return had
+
+
+async def send_due_reminders(bot, now=None):
+    """Send today's plan to everyone who has not got it yet (after 9:00)."""
+    now = now or _now_cairo()
+    if now.hour < 9:
+        return 0
+    today = now.strftime("%Y-%m-%d")
+    plans = plans_load()
+    sent = 0
+    for uid, plan in list(plans.items()):
+        if plan.get("last_sent") == today:
+            continue
+        exam = datetime.strptime(plan["exam"], "%Y-%m-%d").date()
+        if (exam - now.date()).days < -1:
+            plans.pop(uid, None)       # old plan: forget it
+            continue
+        text = plan_day_text(plan, sess_load(uid), now.date())
+        try:
+            await bot.send_message(chat_id=int(uid),
+                                   text="Daily study plan\n\n" + text)
+            sent += 1
+        except Exception as e:
+            logger.warning("Reminder to %s failed: %s", uid, e)
+        plan["last_sent"] = today
+    _json_save(_plans_path(), plans)
+    return sent
+
+
+# ------------------------------------------------------- share (/share)
+SHARE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+SHARE_DAYS = 30
+
+
+def _share_dir() -> str:
+    d = os.path.join(_store_dir(), "shares")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def share_create(uid, indexes=None) -> str:
+    """Snapshot of (some of) the user's lectures. Returns the code."""
+    sessions = sess_load(uid)
+    if indexes:
+        sessions = [sessions[i - 1] for i in indexes
+                    if 1 <= i <= len(sessions)]
+    if not sessions:
+        return ""
+    code = "".join(secrets.choice(SHARE_ALPHABET) for _ in range(8))
+    _json_save(os.path.join(_share_dir(), code + ".json"),
+               {"owner": uid, "created": _today(), "lectures": sessions})
+    return code
+
+
+def share_join(uid, code):
+    """Import a shared snapshot. Returns (added, skipped, error)."""
+    code = re.sub(r"[^A-Z0-9]", "", str(code).upper())
+    if len(code) != 8:
+        return 0, 0, "Invalid code."
+    snap = _json_load(os.path.join(_share_dir(), code + ".json"), None)
+    if not snap:
+        return 0, 0, "Code not found."
+    created = datetime.strptime(snap.get("created", _today()), "%Y-%m-%d")
+    if (datetime.now() - created).days > SHARE_DAYS:
+        return 0, 0, "This code has expired."
+    mine = sess_load(uid)
+    names = {l.get("name") for l in mine}
+    added = skipped = 0
+    for lec in snap.get("lectures", []):
+        name = lec.get("name", "lecture")
+        data = lec.get("data", {})
+        if any(l.get("name") == name and l.get("data") == data
+               for l in mine):
+            skipped += 1               # you already have this exact lecture
+            continue
+        if name in names:
+            name += " (shared)"
+        if name in names or len(mine) >= MAX_LECTURES:
+            skipped += 1
+            continue
+        mine.append({"name": name, "data": data})
+        names.add(name)
+        added += 1
+    _json_save(_sess_path(uid), mine)
+    return added, skipped, ""
+
+
 def _start_optional_health_server():
     port_str = os.environ.get("PORT", "").strip()
     if not port_str:
@@ -777,13 +1388,19 @@ HELP = (
     "it in your collection.\n\n"
     "Collection:\n"
     "/merge - ONE PDF with all your lectures (nothing removed)\n"
-    "/list - show your lectures\n"
-    "/remove N - remove lecture number N\n"
-    "/clear - empty the collection\n\n"
+    "/list - your lectures   /remove N   /clear\n"
+    "/share - code to share them   /join CODE - get a friend's\n\n"
     "Revision:\n"
-    "/quiz - random question, tap to see the answer\n"
-    "/quiz_star - only the highlighted / doctor questions\n"
+    "/last_hour - the must-know PDF for the night before\n"
+    "/compare - all comparisons in tables\n"
+    "/quiz - question, tap to see the answer (weak ones come back)\n"
+    "/quiz_star - only highlighted / doctor questions\n"
+    "/weak - PDF of what you keep forgetting\n"
+    "/exam 5 - mock exam, answer by text or voice, I grade it\n"
+    "/ask your question - answer from your lectures only\n"
     "/anki - flashcards file for Anki\n\n"
+    "Planning:\n"
+    "/plan 20/12 - study schedule + daily reminder (/plan_off)\n\n"
     "Tips: write a caption under the PDF to give instructions, e.g. "
     "'only microbiology'. Start the caption with 'redo' to generate the "
     "lecture again.\n\n"
@@ -968,11 +1585,11 @@ def run_bot():
                 os.remove(path)
 
     # ----------------------------------------------------------------- quiz
-    def _question_view(sessions, flag):
-        pool = quiz_pool(sessions, flag)
-        if not pool:
+    def _question_view(uid, sessions, flag):
+        pick = quiz_pick(sessions, flag, progress_load(uid))
+        if not pick:
             return None, None
-        li, si, ii = random.choice(pool)
+        li, si, ii = pick
         title, it = quiz_item(sessions, li, si, ii)
         mark = "[!] " if it.get("star") else ""
         text = f"{title}\n\nQuestion:\n{mark}{it['q']}"
@@ -987,8 +1604,9 @@ def run_bot():
         await _send_quiz(u, "s")
 
     async def _send_quiz(u: Update, flag):
-        sessions = sess_load(u.effective_user.id)
-        text, kb = _question_view(sessions, flag)
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        text, kb = _question_view(uid, sessions, flag)
         if not text:
             note = ("No highlighted questions yet." if flag == "s" and
                     sessions else "Your collection is empty. "
@@ -999,12 +1617,13 @@ def run_bot():
     async def on_quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
         q = u.callback_query
         await q.answer()
-        sessions = sess_load(q.from_user.id)
+        uid = q.from_user.id
+        sessions = sess_load(uid)
         parts = (q.data or "").split("|")
         try:
             if parts[0] == "qa":
-                li, si, ii, flag = int(parts[1]), int(parts[2]), \
-                    int(parts[3]), parts[4]
+                li, si, ii = int(parts[1]), int(parts[2]), int(parts[3])
+                flag = parts[4]
                 found = quiz_item(sessions, li, si, ii)
                 if not found:
                     return await q.edit_message_text(
@@ -1014,17 +1633,309 @@ def run_bot():
                         f"Answer:\n{it['a']}")
                 if it.get("page"):
                     text += f"\n\n(page {it['page']})"
-                kb = InlineKeyboardMarkup([[InlineKeyboardButton(
-                    "Next question", callback_data=f"qn|{flag}")]])
+                base = f"{li}|{si}|{ii}|{flag}"
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("I knew it",
+                                          callback_data=f"qk|{base}|1"),
+                     InlineKeyboardButton("Forgot",
+                                          callback_data=f"qk|{base}|0")],
+                    [InlineKeyboardButton("Skip",
+                                          callback_data=f"qn|{flag}")]])
                 await q.edit_message_text(text, reply_markup=kb)
-            else:
-                text, kb = _question_view(sessions, parts[1])
-                if not text:
-                    return await q.edit_message_text(
-                        "No questions available. Send /quiz again.")
-                await q.edit_message_text(text, reply_markup=kb)
+                return
+            flag = parts[1]
+            if parts[0] == "qk":
+                li, si, ii, flag = (int(parts[1]), int(parts[2]),
+                                    int(parts[3]), parts[4])
+                found = quiz_item(sessions, li, si, ii)
+                if found:
+                    progress_record(uid, qid_of(found[1]), parts[5] == "1")
+            text, kb = _question_view(uid, sessions, flag)
+            if not text:
+                return await q.edit_message_text(
+                    "No questions available. Send /quiz again.")
+            await q.edit_message_text(text, reply_markup=kb)
         except Exception:
             logger.exception("Quiz callback failed")
+
+    async def weak(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        prog = progress_load(uid)
+        total, new, learning, known = progress_summary(sessions, prog)
+        summary = (f"Known: {known} | Learning: {learning} | "
+                   f"Not seen yet: {new} (of {total})")
+        groups = weak_groups(sessions, prog)
+        if not groups:
+            return await u.message.reply_text(
+                "No weak spots yet.\n" + summary + "\nUse /quiz and tap "
+                "'Forgot' on what you miss, or take an /exam.")
+        out = f"/tmp/weak_{uid}.pdf"
+        try:
+            await asyncio.to_thread(build_sheet_pdf, "Weak Spots",
+                                    groups, out)
+            with open(out, "rb") as f:
+                await u.message.reply_document(
+                    f, filename="Weak_Spots.pdf", caption=summary)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    # ----------------------------------------------- AI limits (non-owners)
+    AI_LIMIT_MSG = ("You reached today's limit for this feature. "
+                    "It resets at midnight (Cairo time).")
+
+    def ai_key(u):
+        return f"ai_{u.effective_user.id}"
+
+    def ai_check(u) -> bool:
+        return is_vip(u) or quota_left(ai_key(u), _ai_limit()) > 0
+
+    def ai_take(u) -> bool:
+        if is_vip(u):
+            return True
+        return quota_take(ai_key(u), _ai_limit())[0]
+
+    def ai_refund(u):
+        if not is_vip(u):
+            quota_refund(ai_key(u))
+
+    # ------------------------------------------------------------ mock exam
+    async def exam(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        await _exam_start(u, c, "a")
+
+    async def exam_star(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        await _exam_start(u, c, "s")
+
+    async def _exam_start(u: Update, c, flag):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        n = int(c.args[0]) if c.args and c.args[0].isdigit() else 5
+        n = max(1, min(n, 15))
+        picks = weighted_sample(sessions, flag, progress_load(uid), n)
+        if not picks:
+            return await u.message.reply_text(
+                "No highlighted questions yet." if sessions and flag == "s"
+                else "Your collection is empty. Send lecture PDFs first.")
+        if not ai_check(u):
+            return await u.message.reply_text(AI_LIMIT_MSG)
+        items = [quiz_item(sessions, *p) for p in picks]
+        c.user_data["exam"] = {"items": items, "answers": [None] * len(items),
+                               "idx": 0}
+        await u.message.reply_text(
+            f"Mock exam: {len(items)} questions. Answer each one by typing "
+            "or by sending a voice note. /skip skips a question, "
+            "/exam_stop cancels.\n\n"
+            f"Question 1/{len(items)}:\n{items[0][1]['q']}")
+
+    async def exam_stop(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        had = c.user_data.pop("exam", None)
+        await u.message.reply_text(
+            "Exam cancelled." if had else "No exam is running.")
+
+    async def _store_answer(u: Update, c, answer) -> bool:
+        exm = c.user_data.get("exam")
+        if not exm or exm["idx"] >= len(exm["items"]):
+            return False
+        exm["answers"][exm["idx"]] = answer
+        exm["idx"] += 1
+        n = len(exm["items"])
+        if exm["idx"] >= n:
+            await _grade(u, c)
+        else:
+            await u.message.reply_text(
+                f"Question {exm['idx'] + 1}/{n}:\n"
+                f"{exm['items'][exm['idx']][1]['q']}")
+        return True
+
+    async def skip(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not await _store_answer(u, c, None):
+            await u.message.reply_text("No exam is running. Try /exam 5")
+
+    async def grade_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        exm = c.user_data.get("exam")
+        if exm and exm["idx"] >= len(exm["items"]):
+            await _grade(u, c)
+        else:
+            await u.message.reply_text("Nothing to grade yet.")
+
+    async def _grade(u: Update, c):
+        exm = c.user_data["exam"]
+        uid = u.effective_user.id
+        if not ai_take(u):
+            return await u.message.reply_text(AI_LIMIT_MSG)
+        msg = await u.message.reply_text("Grading your answers...")
+        try:
+            async with job_lock:
+                grades = await asyncio.to_thread(
+                    grade_exam, exm["items"], exm["answers"])
+        except Exception as err:
+            ai_refund(u)
+            logger.exception("Grading failed")
+            return await msg.edit_text(
+                f"Grading failed: {str(err)[:300]}\n"
+                "Your answers are kept. Send /grade to try again.")
+        for (title, it), g in zip(exm["items"], grades):
+            progress_record(uid, qid_of(it), g["score"] >= 7)
+        c.user_data.pop("exam", None)
+        await msg.delete()
+        for part in split_message(exam_report(exm["items"], grades)):
+            await u.message.reply_text(part)
+
+    async def on_voice(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        exm = c.user_data.get("exam")
+        if not exm or exm["idx"] >= len(exm["items"]):
+            return await u.message.reply_text(
+                "Voice notes are used as answers in /exam. Start one with "
+                "/exam 5")
+        v = u.message.voice
+        if (v.duration or 0) > 180:
+            return await u.message.reply_text(
+                "Voice note is too long (max 3 minutes).")
+        tg_file = await v.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+        await _store_answer(u, c, ("audio", data, v.mime_type or "audio/ogg"))
+
+    # ------------------------------------------------------------------ ask
+    async def ask(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        question = " ".join(c.args or []).strip()
+        if not question:
+            return await u.message.reply_text(
+                "Ask me about your lectures, e.g.\n"
+                "/ask what are the virulence factors of N. meningitidis")
+        sessions = sess_load(u.effective_user.id)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        if not ai_take(u):
+            return await u.message.reply_text(AI_LIMIT_MSG)
+        msg = await u.message.reply_text("Searching your lectures...")
+        hits = retrieve(sessions, question)
+        try:
+            async with job_lock:
+                answer = await asyncio.to_thread(ask_gemini, question, hits)
+        except Exception as err:
+            ai_refund(u)
+            logger.exception("Ask failed")
+            return await msg.edit_text(f"Failed: {str(err)[:300]}")
+        await msg.delete()
+        for part in split_message(answer):
+            await u.message.reply_text(part)
+
+    # ----------------------------------------------- last hour / comparisons
+    async def last_hour(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        groups, mnem, kps = [], [], []
+        for lec in sessions:
+            d = lec.get("data", {})
+            title = d.get("title") or lec.get("name", "")
+            starred = [it for sec in d.get("sections", [])
+                       for it in sec.get("items", []) if it.get("star")]
+            if starred:
+                groups.append((title, starred))
+            for mn in d.get("mnemonics", []):
+                mnem.append(dict(mn, topic=f"{title[:22]}: "
+                                           f"{mn.get('topic', '')}"))
+            kps += d.get("key_points", [])[:2]
+        note = ""
+        if not groups:
+            note = " (no highlighted questions, so all are included)"
+            for lec in sessions:
+                d = lec.get("data", {})
+                items = [it for sec in d.get("sections", [])
+                         for it in sec.get("items", [])]
+                groups.append((d.get("title") or lec.get("name", ""),
+                               items))
+        out = f"/tmp/lasthour_{uid}.pdf"
+        try:
+            await asyncio.to_thread(build_sheet_pdf, "Last Hour Revision",
+                                    groups, out, mnem, kps)
+            total = sum(len(g[1]) for g in groups)
+            with open(out, "rb") as f:
+                await u.message.reply_document(
+                    f, filename="Last_Hour.pdf",
+                    caption=f"{total} must-know questions + mnemonics"
+                            + note)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    async def compare(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        comps = collect_comparisons(sess_load(uid))
+        if not comps:
+            return await u.message.reply_text(
+                "No comparison questions found in your collection.")
+        out = f"/tmp/compare_{uid}.pdf"
+        try:
+            await asyncio.to_thread(build_compare_pdf, comps, out)
+            with open(out, "rb") as f:
+                await u.message.reply_document(
+                    f, filename="Comparison_Sheet.pdf",
+                    caption=f"{len(comps)} comparisons")
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    # ----------------------------------------------------------------- plan
+    async def plan_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        today = _now_cairo().date()
+        if not c.args:
+            plan = plans_load().get(str(uid))
+            if plan:
+                return await u.message.reply_text(
+                    plan_schedule_text(plan, sess_load(uid)))
+            return await u.message.reply_text(
+                "Tell me your exam date:\n/plan 2026-12-20\n/plan 20/12\n"
+                "/plan 10   (10 days from now)")
+        d = parse_exam_date(" ".join(c.args), today)
+        if not d or d <= today:
+            return await u.message.reply_text(
+                "I could not read that date (it must be in the future).\n"
+                "Try: /plan 20/12  or  /plan 10")
+        plan_set(uid, d, today)
+        plan = plans_load()[str(uid)]
+        await u.message.reply_text(
+            plan_schedule_text(plan, sess_load(uid)))
+
+    async def plan_off_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        had = plan_off(u.effective_user.id)
+        await u.message.reply_text(
+            "Plan and reminders stopped." if had else "You have no plan.")
+
+    # ---------------------------------------------------------------- share
+    async def share(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        idx = [int(a) for a in (c.args or []) if a.isdigit()]
+        code = share_create(uid, idx or None)
+        if not code:
+            return await u.message.reply_text(
+                "Nothing to share. Send lecture PDFs first, or check the "
+                "numbers in /list.")
+        await u.message.reply_text(
+            f"Share code: {code}\n\nYour friend sends:  /join {code}\n\n"
+            f"Valid for {SHARE_DAYS} days. Anyone with the code gets a copy "
+            "of these lectures' questions. Tip: /share 1 3 shares only "
+            "lectures 1 and 3.")
+
+    async def join(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not c.args:
+            return await u.message.reply_text("Usage: /join CODE")
+        added, skipped, err = share_join(u.effective_user.id, c.args[0])
+        if err:
+            return await u.message.reply_text(err)
+        await u.message.reply_text(
+            f"Added {added} lecture(s)"
+            + (f", skipped {skipped} you already have" if skipped else "")
+            + ".\n/list to see them, /merge for one PDF.")
 
     # ----------------------------------------------------------- main job
     async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -1112,23 +2023,44 @@ def run_bot():
                         pass
 
     async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if await _store_answer(u, c, ("text", u.message.text or "")):
+            return
         await u.message.reply_text("Please send a PDF file.\n\n" + HELP)
 
     async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
         logger.error("Unhandled error: %s", context.error)
 
+    async def reminder_loop(app):
+        while True:
+            try:
+                await send_due_reminders(app.bot)
+            except Exception:
+                logger.exception("Reminder loop error")
+            await asyncio.sleep(300)
+
+    async def post_init(app):
+        app.bot_data["reminders"] = asyncio.create_task(reminder_loop(app))
+
     logger.info("Starting Telegram bot polling...")
-    app = Application.builder().token(token).build()
-    for cmd, fn in (("start", start), ("help", start), ("id", my_id),
-                    ("models", models), ("stats", stats),
-                    ("allow", allow), ("disallow", disallow),
-                    ("allowed", allowed), ("list", list_cmd),
-                    ("remove", remove), ("clear", clear),
-                    ("merge", merge), ("anki", anki), ("quiz", quiz),
-                    ("quiz_star", quiz_star)):
+    app = (Application.builder().token(token).post_init(post_init).build())
+    commands = (
+        ("start", start), ("help", start), ("id", my_id),
+        ("models", models), ("stats", stats), ("allow", allow),
+        ("disallow", disallow), ("allowed", allowed),
+        ("list", list_cmd), ("remove", remove), ("clear", clear),
+        ("merge", merge), ("anki", anki), ("quiz", quiz),
+        ("quiz_star", quiz_star), ("weak", weak),
+        ("exam", exam), ("exam_star", exam_star),
+        ("exam_stop", exam_stop), ("skip", skip), ("grade", grade_cmd),
+        ("ask", ask), ("last_hour", last_hour), ("compare", compare),
+        ("plan", plan_cmd), ("plan_off", plan_off_cmd),
+        ("share", share), ("join", join),
+    )
+    for cmd, fn in commands:
         app.add_handler(CommandHandler(cmd, fn))
-    app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[an]\|"))
+    app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[ank]\|"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     app.run_polling(drop_pending_updates=True)
