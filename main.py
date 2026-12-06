@@ -98,13 +98,35 @@ Rules:
 - Use ONLY information in the lecture. No outside facts. Fix spelling only.
 - Prioritise: highlighted text > doctor's remarks > bold/headings > rest.
 - Cover every highlighted point and every remark of the doctor at least once.
+- FIRST scan every page for questions that are ALREADY written in the
+  lecture: essay questions, "Discuss ...", "Write short notes", case or
+  sample/past exam questions, and questions the doctor or the student wrote
+  in the margins or on slides. EVERY one of them MUST appear as an item
+  (keep their wording, shorten only if very long) with star=true and a
+  complete model answer built from the lecture (up to 8 lines for these).
+  Put each one in the section that matches where it appears in the lecture.
+- COVERAGE: after the priority questions, make sure EVERY heading,
+  subheading, table, classification, list, definition, mechanism and
+  comparison in the lecture is covered by at least one question, even where
+  nothing is highlighted. Exams often ask about unmarked parts too. These
+  extra questions get star=false.
+- ESSAY: for every MAIN heading of the lecture add one broad essay
+  question ("Discuss ...", "Write an essay on ...") whose answer pulls
+  the whole topic together in up to 8 lines. star=true only if that topic
+  is highlighted or stressed.
 - Question style: "What's ...?", "Compare between ...", "Enumerate ...",
   "Explain ...", "Write short notes on ...". Keep each question one line.
 - Answers: telegraphic, 1-4 lines, use " & " or " - " between points,
   bold nothing, no bullets. Comparisons: one line per side, e.g. "Emetic: ...".
 - Group questions under section headings that follow the lecture order.
   Headings are plain text (no letters or numbers in front).
-- Do not repeat the same question twice.
+- Do not repeat the same question twice (a different angle on the same
+  fact is NOT a repeat, see VARIANTS).
+- VARIANTS: for every item with star=true give "alts": 2-3 OTHER ways an
+  examiner could ask for the SAME content (change the verb or angle:
+  Discuss, Compare, Explain why, Classify, case scenario, Write short
+  notes on ...). One short line each, no answers. For star=false items
+  use an empty list.
 - For every question set "star" to true ONLY if its content is highlighted by
   the student, noted by the student, or stressed by the doctor; else false.
 - For every question set "page" to the PDF page number (1 = first page of
@@ -118,7 +140,8 @@ Rules:
 Return ONLY JSON:
 {"title": str,
  "sections": [{"heading": str, "items": [{"q": str, "a": str,
-                                           "star": bool, "page": int}]}],
+                                           "star": bool, "page": int,
+                                           "alts": [str]}]}],
  "mnemonics": [{"topic": str, "mnemonic": str, "meaning": str}],
  "key_points": [str]}"""
 
@@ -213,9 +236,11 @@ def _validate(data) -> dict:
             page = (it or {}).get("page")
             page = int(page) if str(page).isdigit() and 0 < int(page) < 3000 \
                 else None
-            items.append({"q": q, "a": a,
-                          "star": bool((it or {}).get("star")),
-                          "page": page})
+            star = bool((it or {}).get("star"))
+            alts = [str(x).strip() for x in
+                    ((it or {}).get("alts") or []) if str(x).strip()]
+            items.append({"q": q, "a": a, "star": star, "page": page,
+                          "alts": alts[:3] if star else []})
         if items:
             total += len(items)
             heading = str(sec.get("heading", "")).strip()
@@ -408,7 +433,13 @@ def _a_para(it, S):
     if page:
         ref = (' <font name="Helvetica" size="8" color="#888888">'
                f"[p.{int(page)}]</font>")
-    return Paragraph(_fmt(it.get("a", "")) + ref, S["a"])
+    alts = it.get("alts") or []
+    more = ""
+    if alts:
+        more = ('<br/><font name="Helvetica" size="8.5" '
+                'color="#666666">Also asked as: '
+                + " | ".join(_fmt(a) for a in alts) + "</font>")
+    return Paragraph(_fmt(it.get("a", "")) + ref + more, S["a"])
 
 
 def _cards_flowables(head, mn_list, kp, S, width):
