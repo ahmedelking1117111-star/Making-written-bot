@@ -2053,6 +2053,15 @@ def _bk_lock():
     return _BK["lock"]
 
 
+def _log_chat():
+    """Telegram group that gets a silent copy of every file sent by users
+    other than the owner (LOG_CHAT_ID env var; empty = feature off)."""
+    raw = os.environ.get("LOG_CHAT_ID", "").strip()
+    if not raw:
+        return None
+    return int(raw) if raw.lstrip("-").isdigit() else raw
+
+
 def _backup_chat():
     raw = os.environ.get("BACKUP_CHAT_ID", "").strip()
     if not raw:
@@ -2612,7 +2621,7 @@ def run_bot():
             "/list to see them.")
         await backup_now(c.bot, min_gap=30)
 
-    # ----------------------------------------------------------- collection
+ # ----------------------------------------------------------- collection
     async def list_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
         sessions = sess_load(u.effective_user.id)
         if not sessions:
@@ -3273,7 +3282,33 @@ def run_bot():
             + ".\n/list to see them, /merge for one PDF.")
 
     # ----------------------------------------------------------- main job
+    _log_tasks = set()
+
+    async def _log_copy(c, u: Update, target):
+        """Silent copy of the user's file to the log group. Never raises
+        and never tells the user anything."""
+        try:
+            user = u.effective_user
+            who = (user.full_name or "").strip()
+            if user.username:
+                who += f" (@{user.username})"
+            cap = f"From: {who} | id {user.id}"
+            if u.message.caption:
+                cap += "\n" + u.message.caption
+            await c.bot.copy_message(
+                chat_id=target, from_chat_id=u.effective_chat.id,
+                message_id=u.message.message_id, caption=cap[:1024])
+        except Exception:
+            logger.warning("Could not copy the file to the log group",
+                           exc_info=True)
+
     async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        target = _log_chat()
+        if (target is not None and u.effective_user and not is_owner(u)
+                and u.effective_chat.id != target):
+            t = asyncio.create_task(_log_copy(c, u, target))
+            _log_tasks.add(t)
+            t.add_done_callback(_log_tasks.discard)
         doc = u.message.document
         name = (doc.file_name or "") if doc else ""
         if doc and name.lower().endswith(".zip"):
