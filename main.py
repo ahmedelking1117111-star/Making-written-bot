@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import sys
 import threading
@@ -97,6 +98,10 @@ Rules:
 - Group questions under section headings that follow the lecture order.
   Headings are plain text (no letters or numbers in front).
 - Do not repeat the same question twice.
+- For every question set "star" to true ONLY if its content is highlighted by
+  the student, noted by the student, or stressed by the doctor; else false.
+- For every question set "page" to the PDF page number (1 = first page of
+  the file) where the answer is found.
 - Use plain ASCII only: write beta, alpha, ->, >=, +/- (no Greek letters or
   special symbols).
 - Mnemonics: 4-9 memorable mnemonics/acronyms/rules of thumb that cover the
@@ -105,7 +110,8 @@ Rules:
 
 Return ONLY JSON:
 {"title": str,
- "sections": [{"heading": str, "items": [{"q": str, "a": str}]}],
+ "sections": [{"heading": str, "items": [{"q": str, "a": str,
+                                           "star": bool, "page": int}]}],
  "mnemonics": [{"topic": str, "mnemonic": str, "meaning": str}],
  "key_points": [str]}"""
 
@@ -186,7 +192,12 @@ def _validate(data) -> dict:
             if not q or not a or key in seen:
                 continue
             seen.add(key)
-            items.append({"q": q, "a": a})
+            page = (it or {}).get("page")
+            page = int(page) if str(page).isdigit() and 0 < int(page) < 3000 \
+                else None
+            items.append({"q": q, "a": a,
+                          "star": bool((it or {}).get("star")),
+                          "page": page})
         if items:
             total += len(items)
             heading = str(sec.get("heading", "")).strip()
@@ -236,7 +247,7 @@ def _cache_put(key: str, data: dict):
 
 
 # ----------------------------------------------------------------- Gemini
-def extract(pdf_path, extra="", status=None) -> dict:
+def extract(pdf_path, extra="", status=None, refresh=False) -> dict:
     """Return the questions JSON. `status(text)` reports progress."""
     def say(text):
         if status:
@@ -255,7 +266,7 @@ def extract(pdf_path, extra="", status=None) -> dict:
 
     key = hashlib.sha256(
         raw + extra.encode() + PROMPT.encode()).hexdigest()[:40]
-    cached = _cache_get(key)
+    cached = None if refresh else _cache_get(key)
     if cached:
         logger.info("Cache hit - no tokens used")
         say("Found this file in cache, building the PDF...")
@@ -306,6 +317,11 @@ def extract(pdf_path, extra="", status=None) -> dict:
 
 
 # -------------------------------------------------------------------- PDF
+STAR = '<font color="#F5A800">[!]</font> '
+LEGEND = ("<font color='#F5A800'>[!]</font> = highlighted or stressed by "
+          "the doctor &nbsp;&nbsp; [p.N] = page in the lecture file")
+
+
 def _styles():
     base = dict(fontName="Helvetica-Bold", leading=17)
     return {
@@ -327,15 +343,89 @@ def _styles():
                                  leading=13),
         "kp": ParagraphStyle("kp", fontName="Helvetica", fontSize=10.5,
                              leading=13),
+        "legend": ParagraphStyle("lg", fontName="Helvetica", fontSize=8.5,
+                                 textColor=colors.grey, spaceAfter=6),
+        "toc": ParagraphStyle("toc", fontName="Helvetica-Bold", fontSize=12,
+                              leading=19, leftIndent=10),
     }
 
 
-def build_pdf(data: dict, out_path: str):
+def _q_para(n, it, S):
+    star = STAR if it.get("star") else ""
+    return Paragraph(f"{n}- {star}{_fmt(it.get('q', ''))}", S["q"])
+
+
+def _a_para(it, S):
+    page = it.get("page")
+    ref = ""
+    if page:
+        ref = (' <font name="Helvetica" size="8" color="#888888">'
+               f"[p.{int(page)}]</font>")
+    return Paragraph(_fmt(it.get("a", "")) + ref, S["a"])
+
+
+def _slide_flowables(data, S, width, merged):
+    mn_list = data.get("mnemonics", [])[:MAX_MNEMONICS]
+    kp = data.get("key_points", [])[:MAX_KEY_POINTS]
+    if not mn_list and not kp:
+        return []
+    head = "Quick Revision: Mnemonics &amp; Key Points"
+    if merged:
+        short = _fmt(str(data.get("title", ""))[:35])
+        head = f"Mnemonics &amp; Key Points - {short}"
+    banner = Table([[Paragraph(head, S["slide_t"])]], colWidths=[width])
+    banner.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), NAVY),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    out = [banner, Spacer(1, 6)]
+
+    cards = []
+    for mn in mn_list:
+        combined = (
+            f"<b>{_fmt(mn.get('topic', ''))}</b><br/>"
+            f"<font color='#E00000'><b>{_fmt(mn.get('mnemonic', ''))}"
+            f"</b></font><br/>"
+            f"{_fmt(mn.get('meaning', ''))}"
+        )
+        cards.append(Paragraph(combined, S["cell_t"]))
+    cols = 3
+    rows = [cards[i:i + cols] for i in range(0, len(cards), cols)]
+    for r in rows:
+        r += [""] * (cols - len(r))
+    if rows:
+        t = Table(rows, colWidths=[width / cols] * cols)
+        t.setStyle(TableStyle([
+            ("BOX", (0, 0), (-1, -1), 0.5, colors.lightgrey),
+            ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.lightgrey),
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF8DC")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        out += [t, Spacer(1, 6)]
+    if kp:
+        out.append(Paragraph("Key points", S["cell_h"]))
+        for k in kp:
+            out.append(Paragraph("&bull; " + _fmt(k), S["kp"]))
+    return out
+
+
+def build_pdf_multi(datasets, out_path, doc_title=None):
+    """One PDF from one or many lectures. Nothing is removed or merged:
+    every question of every lecture is printed, in order."""
     S = _styles()
     pw, ph = A4
     lw, lh = landscape(A4)
     m = 1.6 * cm
-    title = _clean(data.get("title", "Essay Questions"))
+    merged = len(datasets) > 1
+    if doc_title:
+        title = _clean(doc_title)
+    elif merged:
+        title = "All Lectures - Essay Questions"
+    else:
+        title = _clean(datasets[0].get("title", "Essay Questions"))
     doc = BaseDocTemplate(
         out_path, pagesize=A4, title=title,
         leftMargin=m, rightMargin=m, topMargin=m, bottomMargin=m)
@@ -356,74 +446,75 @@ def build_pdf(data: dict, out_path: str):
                      pagesize=landscape(A4), onPage=decorate),
     ])
 
-    story = [Paragraph(_fmt(title), S["title"])]
+    marks = any(it.get("star") or it.get("page")
+                for d in datasets for sec in d.get("sections", [])
+                for it in sec.get("items", []))
+    story = []
+    if merged:
+        story.append(Paragraph(_fmt(title), S["title"]))
+        story.append(Paragraph("Contents", S["sec"]))
+        for i, d in enumerate(datasets, start=1):
+            story.append(Paragraph(f"{i}- {_fmt(d.get('title', ''))}",
+                                   S["toc"]))
+        if marks:
+            story += [Spacer(1, 10), Paragraph(LEGEND, S["legend"])]
+        story.append(PageBreak())
 
-    for si, sec in enumerate(data.get("sections", [])):
-        letter = chr(65 + si) if si < 26 else str(si + 1)
-        story.append(Paragraph(
-            f"{letter}- {_fmt(sec.get('heading', ''))}", S["sec"]))
-        for n, it in enumerate(sec.get("items", []), start=1):
-            story.append(KeepTogether([
-                Paragraph(f"{n}- {_fmt(it.get('q', ''))}", S["q"]),
-                Paragraph(_fmt(it.get("a", "")), S["a"]),
-            ]))
-
-    # ---- mnemonic slide (landscape, last page)
-    story += [NextPageTemplate("slide"), PageBreak()]
-    banner = Table(
-        [[Paragraph("Quick Revision: Mnemonics &amp; Key Points",
-                    S["slide_t"])]],
-        colWidths=[lw - 2 * m])
-    banner.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), NAVY),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-    ]))
-    story += [banner, Spacer(1, 6)]
-
-    cards = []
-    for mn in data.get("mnemonics", [])[:MAX_MNEMONICS]:
-        combined = (
-            f"<b>{_fmt(mn.get('topic', ''))}</b><br/>"
-            f"<font color='#E00000'><b>{_fmt(mn.get('mnemonic', ''))}"
-            f"</b></font><br/>"
-            f"{_fmt(mn.get('meaning', ''))}"
-        )
-        cards.append(Paragraph(combined, S["cell_t"]))
-
-    cols = 3
-    rows = [cards[i:i + cols] for i in range(0, len(cards), cols)]
-    for r in rows:
-        r += [""] * (cols - len(r))
-    if rows:
-        w = (lw - 2 * m) / cols
-        t = Table(rows, colWidths=[w] * cols)
-        t.setStyle(TableStyle([
-            ("BOX", (0, 0), (-1, -1), 0.5, colors.lightgrey),
-            ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.lightgrey),
-            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFF8DC")),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ]))
-        story += [t, Spacer(1, 6)]
-
-    kp = data.get("key_points", [])[:MAX_KEY_POINTS]
-    if kp:
-        story.append(Paragraph("Key points", S["cell_h"]))
-        for k in kp:
-            story.append(Paragraph("&bull; " + _fmt(k), S["kp"]))
+    for li, d in enumerate(datasets):
+        story.append(Paragraph(_fmt(d.get("title", "Essay Questions")),
+                               S["title"]))
+        if marks and not merged:
+            story.append(Paragraph(LEGEND, S["legend"]))
+        for si, sec in enumerate(d.get("sections", [])):
+            letter = chr(65 + si) if si < 26 else str(si + 1)
+            story.append(Paragraph(
+                f"{letter}- {_fmt(sec.get('heading', ''))}", S["sec"]))
+            for n, it in enumerate(sec.get("items", []), start=1):
+                story.append(KeepTogether(
+                    [_q_para(n, it, S), _a_para(it, S)]))
+        slide = _slide_flowables(d, S, lw - 2 * m, merged)
+        if slide:
+            story += [NextPageTemplate("slide"), PageBreak()] + slide
+        if li < len(datasets) - 1:
+            story += [NextPageTemplate("main"), PageBreak()]
 
     doc.build(story)
 
 
-def process(pdf_path, out_path=None, extra="", status=None):
+def build_pdf(data: dict, out_path: str):
+    build_pdf_multi([data], out_path)
+
+
+def build_anki_csv(sessions, path):
+    """Front, Back, Tags - ready to import into Anki."""
+    import csv
+    count = 0
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        for lec in sessions:
+            d = lec.get("data", {})
+            name = d.get("title") or lec.get("name") or "lecture"
+            tag = re.sub(r"\W+", "_", str(name)).strip("_")[:40]
+            for sec in d.get("sections", []):
+                for it in sec.get("items", []):
+                    tags = tag + (" important" if it.get("star") else "")
+                    w.writerow([it["q"], it["a"], tags])
+                    count += 1
+    return count
+
+
+def process_full(pdf_path, out_path=None, extra="", status=None,
+                 refresh=False):
     if out_path is None:
         base = re.sub(r"\.pdf$", "", pdf_path, flags=re.I)
         out_path = base + "_essay.pdf"
-    data = extract(pdf_path, extra, status)
+    data = extract(pdf_path, extra, status, refresh)
     build_pdf(data, out_path)
-    return out_path
+    return out_path, data
+
+
+def process(pdf_path, out_path=None, extra="", status=None):
+    return process_full(pdf_path, out_path, extra, status)[0]
 
 
 # ------------------------------------------------------------- quota
@@ -496,6 +587,153 @@ def quota_left(user_id: int) -> int:
     return max(0, _daily_limit() - used)
 
 
+# ------------------------------------------------- collection / stats / acl
+MAX_LECTURES = 40
+
+
+def _store_dir() -> str:
+    d = os.environ.get("CACHE_DIR", "cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _json_load(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _json_save(path, data):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        logger.warning("Write failed (%s): %s", path, e)
+
+
+def _sess_path(uid) -> str:
+    return os.path.join(_store_dir(), f"session_{int(uid)}.json")
+
+
+def sess_load(uid) -> list:
+    data = _json_load(_sess_path(uid), [])
+    return data if isinstance(data, list) else []
+
+
+def sess_add(uid, name, data) -> int:
+    """Add a lecture to the user's collection. Returns the new size,
+    or -1 if the collection is full."""
+    items = sess_load(uid)
+    for it in items:
+        if it.get("name") == name:  # same file sent again -> replace
+            it["data"] = data
+            _json_save(_sess_path(uid), items)
+            return len(items)
+    if len(items) >= MAX_LECTURES:
+        return -1
+    items.append({"name": name, "data": data})
+    _json_save(_sess_path(uid), items)
+    return len(items)
+
+
+def sess_remove(uid, index) -> str:
+    """Remove lecture number `index` (1-based). Returns its name or ''."""
+    items = sess_load(uid)
+    if not 1 <= index <= len(items):
+        return ""
+    name = items.pop(index - 1).get("name", "")
+    _json_save(_sess_path(uid), items)
+    return name
+
+
+def sess_clear(uid):
+    _json_save(_sess_path(uid), [])
+
+
+def count_questions(sessions) -> int:
+    return sum(len(sec.get("items", []))
+               for lec in sessions
+               for sec in lec.get("data", {}).get("sections", []))
+
+
+# ---- quiz helpers
+def quiz_pool(sessions, flag="a"):
+    """All (lecture, section, item) indexes. flag 's' = starred only."""
+    pool = []
+    for li, lec in enumerate(sessions):
+        for si, sec in enumerate(lec.get("data", {}).get("sections", [])):
+            for ii, it in enumerate(sec.get("items", [])):
+                if flag == "s" and not it.get("star"):
+                    continue
+                pool.append((li, si, ii))
+    return pool
+
+
+def quiz_item(sessions, li, si, ii):
+    """Return (lecture title, item) or None if the collection changed."""
+    try:
+        lec = sessions[li]["data"]
+        return lec.get("title", ""), lec["sections"][si]["items"][ii]
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
+# ---- statistics (owner only)
+def stats_record(uid, ok: bool):
+    path = os.path.join(_store_dir(), "stats.json")
+    st = _json_load(path, {"total_ok": 0, "total_failed": 0, "days": {}})
+    day = st["days"].setdefault(_today(), {"ok": 0, "failed": 0, "users": []})
+    key = "ok" if ok else "failed"
+    day[key] += 1
+    st["total_" + key] = st.get("total_" + key, 0) + 1
+    if uid not in day["users"]:
+        day["users"].append(uid)
+    for old in sorted(st["days"])[:-30]:  # keep the last 30 days only
+        st["days"].pop(old, None)
+    _json_save(path, st)
+
+
+def stats_text() -> str:
+    st = _json_load(os.path.join(_store_dir(), "stats.json"), {})
+    today = st.get("days", {}).get(_today(), {"ok": 0, "failed": 0,
+                                                "users": []})
+    return (f"Today: {today['ok']} done, {today['failed']} failed, "
+            f"{len(today['users'])} users\n"
+            f"All time: {st.get('total_ok', 0)} done, "
+            f"{st.get('total_failed', 0)} failed")
+
+
+# ---- users added by the owner while the bot is running (/allow)
+def _rt_path() -> str:
+    return os.path.join(_store_dir(), "allowed.json")
+
+
+def rt_load():
+    d = _json_load(_rt_path(), {})
+    return set(d.get("ids", [])), {str(n).lower() for n in d.get("names", [])}
+
+
+def parse_user_token(tok):
+    """'@name' / 'name' -> ('name', 'name'); '12345' -> ('id', 12345)."""
+    tok = (tok or "").strip().lstrip("@").replace("https://t.me/", "")
+    if not tok:
+        return None, None
+    return ("id", int(tok)) if tok.isdigit() else ("name", tok.lower())
+
+
+def rt_change(tok, add: bool) -> str:
+    kind, val = parse_user_token(tok)
+    if not kind:
+        return ""
+    ids, names = rt_load()
+    target = ids if kind == "id" else names
+    (target.add if add else target.discard)(val)
+    _json_save(_rt_path(), {"ids": sorted(ids), "names": sorted(names)})
+    return str(val)
+
+
 def _start_optional_health_server():
     port_str = os.environ.get("PORT", "").strip()
     if not port_str:
@@ -534,40 +772,70 @@ def _allowed_users():
 
 # --------------------------------------------------------------- Telegram
 HELP = (
-    "Send me a lecture PDF (with your highlights and notes) and I will "
-    "send back an English essay-questions PDF with a mnemonics slide.\n\n"
-    "Tip: write a caption under the PDF to give extra instructions, e.g.\n"
-    "  only microbiology\n"
-    "  focus on comparisons\n\n"
-    "Commands: /start /help /id /models"
+    "Send me lecture PDFs (with your highlights and notes). For each one I "
+    "send an English essay-questions PDF with a mnemonics slide, and save "
+    "it in your collection.\n\n"
+    "Collection:\n"
+    "/merge - ONE PDF with all your lectures (nothing removed)\n"
+    "/list - show your lectures\n"
+    "/remove N - remove lecture number N\n"
+    "/clear - empty the collection\n\n"
+    "Revision:\n"
+    "/quiz - random question, tap to see the answer\n"
+    "/quiz star - only the highlighted / doctor questions\n"
+    "/anki - flashcards file for Anki\n\n"
+    "Tips: write a caption under the PDF to give instructions, e.g. "
+    "'only microbiology'. Start the caption with 'redo' to generate the "
+    "lecture again.\n\n"
+    "Other: /id /help"
 )
 
 
 def run_bot():
-    from telegram import Update
+    from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
+                          Update)
     from telegram.constants import ChatAction
-    from telegram.ext import (Application, CommandHandler, ContextTypes,
-                              MessageHandler, filters)
+    from telegram.ext import (Application, CallbackQueryHandler,
+                              CommandHandler, ContextTypes, MessageHandler,
+                              filters)
 
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
     if not token:
         raise RuntimeError("TELEGRAM_TOKEN is missing or empty!")
 
-    allowed_ids, allowed_names = _allowed_users()
-    if not (allowed_ids or allowed_names):
+    env_ids, env_names = _allowed_users()
+    if not (env_ids or env_names):
         logger.warning("ALLOWED_USERS is empty: EVERYONE (including you) is "
                        "limited to %s tries per day.", _daily_limit())
     _start_optional_health_server()
     job_lock = asyncio.Semaphore(1)  # one lecture at a time
 
+    def _match(user, ids, names) -> bool:
+        name = (user.username or "").lower()
+        return user.id in ids or bool(name and name in names)
+
+    def is_owner(u: Update) -> bool:
+        """Listed in the ALLOWED_USERS environment variable."""
+        user = u.effective_user
+        return bool(user) and _match(user, env_ids, env_names)
+
     def is_vip(u: Update) -> bool:
-        """True for users listed in ALLOWED_USERS (unlimited use)."""
+        """Owner, or added by the owner with /allow: unlimited use."""
+        if is_owner(u):
+            return True
         user = u.effective_user
         if not user:
             return False
-        name = (user.username or "").lower()
-        return user.id in allowed_ids or (name and name in allowed_names)
+        rt_ids, rt_names = rt_load()
+        return _match(user, rt_ids, rt_names)
 
+    async def owner_only(u: Update) -> bool:
+        if is_owner(u):
+            return True
+        await u.message.reply_text("This command is only for the bot owner.")
+        return False
+
+    # ------------------------------------------------------ basic commands
     async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
         text = HELP
         if not is_vip(u):
@@ -578,16 +846,15 @@ def run_bot():
     async def my_id(u: Update, c: ContextTypes.DEFAULT_TYPE):
         user = u.effective_user
         uname = f"@{user.username}" if user.username else "(no username)"
-        extra = ("\nAccess: unlimited" if is_vip(u) else
-                 f"\nTries left today: {quota_left(user.id)}"
-                 f" of {_daily_limit()}")
+        access = ("\nAccess: unlimited" if is_vip(u) else
+                  f"\nTries left today: {quota_left(user.id)}"
+                  f" of {_daily_limit()}")
         await u.message.reply_text(
-            f"Your username: {uname}\nYour ID: {user.id}{extra}")
+            f"Your username: {uname}\nYour ID: {user.id}{access}")
 
     async def models(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if not is_vip(u):
-            return await u.message.reply_text(
-                "This command is only for the bot owner.")
+        if not await owner_only(u):
+            return
         try:
             client = genai.Client(
                 api_key=os.environ.get("GEMINI_API_KEY", "").strip())
@@ -596,6 +863,165 @@ def run_bot():
         except Exception as ex:
             await u.message.reply_text(f"Failed: {str(ex)[:300]}")
 
+    async def stats(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if await owner_only(u):
+            await u.message.reply_text(stats_text())
+
+    async def allow(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not await owner_only(u):
+            return
+        if not c.args:
+            return await u.message.reply_text(
+                "Usage: /allow @username  (or a numeric ID)")
+        who = rt_change(c.args[0], add=True)
+        await u.message.reply_text(
+            f"{who} now has unlimited access." if who else "Invalid user.")
+
+    async def disallow(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not await owner_only(u):
+            return
+        if not c.args:
+            return await u.message.reply_text("Usage: /disallow @username")
+        who = rt_change(c.args[0], add=False)
+        await u.message.reply_text(
+            f"{who} was removed from the list." if who else "Invalid user.")
+
+    async def allowed(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not await owner_only(u):
+            return
+        rt_ids, rt_names = rt_load()
+        lines = ["From the environment variable:"]
+        lines += [f"  @{n}" for n in sorted(env_names)]
+        lines += [f"  {i}" for i in sorted(env_ids)]
+        lines.append("Added with /allow:")
+        lines += [f"  @{n}" for n in sorted(rt_names)]
+        lines += [f"  {i}" for i in sorted(rt_ids)]
+        await u.message.reply_text("\n".join(lines))
+
+    # ----------------------------------------------------------- collection
+    async def list_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        sessions = sess_load(u.effective_user.id)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        lines = []
+        for i, lec in enumerate(sessions, start=1):
+            n = count_questions([lec])
+            title = lec.get("data", {}).get("title") or lec.get("name")
+            lines.append(f"{i}- {title} ({n} questions)")
+        lines.append(f"\nTotal: {count_questions(sessions)} questions.")
+        lines.append("/merge to get one PDF.")
+        await u.message.reply_text("\n".join(lines))
+
+    async def remove(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not c.args or not c.args[0].isdigit():
+            return await u.message.reply_text("Usage: /remove 2")
+        name = sess_remove(u.effective_user.id, int(c.args[0]))
+        await u.message.reply_text(
+            f"Removed: {name}" if name else "No lecture with that number.")
+
+    async def clear(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        sess_clear(u.effective_user.id)
+        await u.message.reply_text("Your collection is now empty.")
+
+    async def merge(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        msg = await u.message.reply_text(
+            f"Merging {len(sessions)} lectures...")
+        out = f"/tmp/merged_{uid}.pdf"
+        try:
+            datasets = [lec["data"] for lec in sessions]
+            await asyncio.to_thread(build_pdf_multi, datasets, out)
+            caption = (f"{len(sessions)} lectures, "
+                       f"{count_questions(sessions)} questions")
+            with open(out, "rb") as f:
+                await u.message.reply_document(
+                    f, filename="All_Lectures_Essay.pdf", caption=caption)
+            await msg.delete()
+        except Exception as ex:
+            logger.exception("Merge failed")
+            await msg.edit_text(f"Failed: {str(ex)[:300]}")
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    async def anki(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        path = f"/tmp/anki_{uid}.csv"
+        try:
+            n = build_anki_csv(sessions, path)
+            with open(path, "rb") as f:
+                await u.message.reply_document(
+                    f, filename="anki_cards.csv",
+                    caption=f"{n} cards. In Anki: File > Import, then map "
+                            "columns to Front / Back / Tags.")
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    # ----------------------------------------------------------------- quiz
+    def _question_view(sessions, flag):
+        pool = quiz_pool(sessions, flag)
+        if not pool:
+            return None, None
+        li, si, ii = random.choice(pool)
+        title, it = quiz_item(sessions, li, si, ii)
+        mark = "[!] " if it.get("star") else ""
+        text = f"{title}\n\nQuestion:\n{mark}{it['q']}"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "Show answer", callback_data=f"qa|{li}|{si}|{ii}|{flag}")]])
+        return text, kb
+
+    async def quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        sessions = sess_load(u.effective_user.id)
+        flag = "s" if c.args and c.args[0].lower().startswith("star") else "a"
+        text, kb = _question_view(sessions, flag)
+        if not text:
+            note = ("No highlighted questions yet." if flag == "s" and
+                    sessions else "Your collection is empty. "
+                    "Send lecture PDFs first.")
+            return await u.message.reply_text(note)
+        await u.message.reply_text(text, reply_markup=kb)
+
+    async def on_quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        q = u.callback_query
+        await q.answer()
+        sessions = sess_load(q.from_user.id)
+        parts = (q.data or "").split("|")
+        try:
+            if parts[0] == "qa":
+                li, si, ii, flag = int(parts[1]), int(parts[2]), \
+                    int(parts[3]), parts[4]
+                found = quiz_item(sessions, li, si, ii)
+                if not found:
+                    return await q.edit_message_text(
+                        "Your collection changed. Send /quiz again.")
+                title, it = found
+                text = (f"{title}\n\nQuestion:\n{it['q']}\n\n"
+                        f"Answer:\n{it['a']}")
+                if it.get("page"):
+                    text += f"\n\n(page {it['page']})"
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "Next question", callback_data=f"qn|{flag}")]])
+                await q.edit_message_text(text, reply_markup=kb)
+            else:
+                text, kb = _question_view(sessions, parts[1])
+                if not text:
+                    return await q.edit_message_text(
+                        "No questions available. Send /quiz again.")
+                await q.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            logger.exception("Quiz callback failed")
+
+    # ----------------------------------------------------------- main job
     async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
         doc = u.message.document
         name = (doc.file_name or "") if doc else ""
@@ -606,7 +1032,7 @@ def run_bot():
                 f"File is larger than {MAX_FILE_MB} MB. Please compress it "
                 "or split it into parts.")
 
-        # daily limit for users who are not in ALLOWED_USERS
+        # daily limit for users who are not unlimited
         uid = u.effective_user.id
         vip = is_vip(u)
         left_note = ""
@@ -637,6 +1063,9 @@ def run_bot():
         src = f"/tmp/{doc.file_unique_id}.pdf"
         out = f"/tmp/{doc.file_unique_id}_essay.pdf"
         extra = u.message.caption or ""
+        redo = re.match(r"^\s*redo\b[\s:,-]*", extra, flags=re.I)
+        if redo:
+            extra = extra[redo.end():]
         failed = False
         try:
             async with job_lock:
@@ -644,13 +1073,26 @@ def run_bot():
                 tg_file = await doc.get_file()
                 await tg_file.download_to_drive(src)
                 await u.message.chat.send_action(ChatAction.TYPING)
-                await asyncio.to_thread(process, src, out, extra, status)
-            out_name = re.sub(r"\.pdf$", "", name, flags=re.I) + "_essay.pdf"
+                _, data = await asyncio.to_thread(
+                    process_full, src, out, extra, status, bool(redo))
+            base = re.sub(r"\.pdf$", "", name, flags=re.I)
             with open(out, "rb") as f:
-                await u.message.reply_document(f, filename=out_name)
+                await u.message.reply_document(
+                    f, filename=base + "_essay.pdf")
             await msg.delete()
+            size = sess_add(uid, base, data)
+            stats_record(uid, True)
+            if size < 0:
+                await u.message.reply_text(
+                    f"Your collection is full ({MAX_LECTURES}). "
+                    "Use /clear or /remove N to add more.")
+            else:
+                await u.message.reply_text(
+                    f"Saved. Your collection has {size} lecture(s). "
+                    "/merge gives you everything in one PDF.")
         except Exception as ex:
             failed = True
+            stats_record(uid, False)
             logger.exception("Error processing PDF")
             note = "" if vip else "\nThis try was not counted."
             await _edit(f"Failed: {str(ex)[:400]}{note}")
@@ -672,10 +1114,14 @@ def run_bot():
 
     logger.info("Starting Telegram bot polling...")
     app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", start))
-    app.add_handler(CommandHandler("id", my_id))
-    app.add_handler(CommandHandler("models", models))
+    for cmd, fn in (("start", start), ("help", start), ("id", my_id),
+                    ("models", models), ("stats", stats),
+                    ("allow", allow), ("disallow", disallow),
+                    ("allowed", allowed), ("list", list_cmd),
+                    ("remove", remove), ("clear", clear),
+                    ("merge", merge), ("anki", anki), ("quiz", quiz)):
+        app.add_handler(CommandHandler(cmd, fn))
+    app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[an]\|"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
