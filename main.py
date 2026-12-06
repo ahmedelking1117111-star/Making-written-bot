@@ -84,7 +84,7 @@ MAX_EXTRA_CHARS = 300     # length of the caption instructions
 # Lite mode: users who are not in ALLOWED_USERS and not added with /allow.
 # They only get "send a PDF -> short Q&A PDF", nothing else.
 LITE_MAX_MB = 5           # biggest PDF a lite user can send
-LITE_MAX_TOKENS = 3500    # short answers = very few tokens
+LITE_MAX_TOKENS = 4500    # short answers = very few tokens
 LITE_HINT = "Send a file to convert it into questions."
 
 # Bottom keyboard for registered users (owner + /allow list). Each row is a
@@ -107,9 +107,10 @@ sheet for it.
 
 Rules:
 - English only. Use ONLY information in the lecture. Plain ASCII only.
-- 8 to 12 questions in total, covering the main headings of the lecture.
+- 10 to 15 questions in total (never fewer than 10, never more than 15),
+  covering the main headings of the lecture.
 - Each question is one line. Each answer is 1 or 2 short lines.
-- Group the questions under 2 to 4 plain section headings.
+- Group the questions under 2 to 5 plain section headings.
 
 Return ONLY JSON:
 {"title": str,
@@ -3361,7 +3362,14 @@ def run_bot():
             who = (user.full_name or "").strip()
             if user.username:
                 who += f" (@{user.username})"
-            cap = f"From: {who} | id {user.id}"
+            sent = u.message.date or datetime.now(timezone.utc)
+            try:
+                from zoneinfo import ZoneInfo
+                sent = sent.astimezone(ZoneInfo("Africa/Cairo"))
+            except Exception:
+                pass
+            cap = (f"From: {who} | id {user.id}\n"
+                   f"Sent: {sent.strftime('%Y-%m-%d %H:%M')}")
             if u.message.caption:
                 cap += "\n" + u.message.caption
             await c.bot.copy_message(
