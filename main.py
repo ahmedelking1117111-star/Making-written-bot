@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from xml.sax.saxutils import escape
@@ -1386,6 +1387,240 @@ def share_join(uid, code):
     return added, skipped, ""
 
 
+# ------------------------------- missed questions / review / progress / status
+MISSED_NAME = "Missed exam questions"
+REVIEW_HOUR = 17        # evening review reminder starts at this hour (Cairo)
+REVIEW_LAST_HOUR = 22   # ...and is not sent after this hour
+
+MISSED_PROMPT = """You are a study assistant for a medical student. The student
+got this question in a real exam. Answer it using ONLY the notes below (exam
+notes made from the student's lectures).
+Rules:
+- If the notes do not contain enough to answer it, set "covered" to false
+  and "a" to "".
+- Otherwise write a short exam-ready model answer in English: telegraphic,
+  1-6 lines, use " & " or " - " between points, no bullets, no bold. For
+  comparisons use one line per side, e.g. "Emetic: ...".
+- Use plain ASCII only (beta, alpha, ->, >=, +/-).
+Return ONLY JSON: {{"covered": bool, "a": str}}
+
+NOTES:
+{notes}
+
+QUESTION: {question}"""
+
+
+def _parse_missed(text):
+    data = json.loads(re.sub(r"^```(?:json)?|```$", "",
+                             (text or "").strip()).strip())
+    if not isinstance(data, dict):
+        raise ValueError("Not a JSON object")
+    covered = (data.get("covered") is True
+               or str(data.get("covered")).lower() == "true")
+    answer = str(data.get("a", "")).strip()
+    if covered and not answer:
+        raise ValueError("Empty answer")
+    return {"covered": covered and bool(answer), "a": answer}
+
+
+def missed_gemini(question, hits, status=None) -> dict:
+    client = _get_client()
+    prompt = MISSED_PROMPT.format(notes=format_notes(hits),
+                                  question=question[:500])
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json", max_output_tokens=1500)
+    return _run_models(client, [prompt], config, _parse_missed, status)
+
+
+def missed_add(uid, question, answer) -> int:
+    """Save an exam question in the special 'Missed exam questions' lecture.
+    Returns how many missed questions are saved, or -1 if the collection
+    is full."""
+    items = sess_load(uid)
+    entry = next((l for l in items if l.get("name") == MISSED_NAME), None)
+    if entry is None:
+        if len(items) >= MAX_LECTURES:
+            return -1
+        entry = {"name": MISSED_NAME,
+                 "data": {"title": MISSED_NAME,
+                          "sections": [{"heading": "Asked in exams",
+                                        "items": []}],
+                          "mnemonics": [], "key_points": []}}
+        items.append(entry)
+    new = {"q": question.strip(), "a": answer.strip(), "star": True,
+           "page": None, "alts": []}
+    bucket = entry["data"]["sections"][0]["items"]
+    for i, old in enumerate(bucket):
+        if qid_of(old) == qid_of(new):     # same question again: update
+            bucket[i] = new
+            break
+    else:
+        bucket.append(new)
+    _json_save(_sess_path(uid), items)
+    return len(bucket)
+
+
+# ---- daily review reminder (questions that are due)
+def _reviews_path() -> str:
+    return os.path.join(_store_dir(), "reviews.json")
+
+
+def reviews_load() -> dict:
+    d = _json_load(_reviews_path(), {})
+    return d if isinstance(d, dict) else {}
+
+
+def review_set(uid, on: bool):
+    reviews = reviews_load()
+    if on:
+        reviews.setdefault(str(uid), {"last_sent": ""})
+    else:
+        reviews.pop(str(uid), None)
+    _json_save(_reviews_path(), reviews)
+
+
+def due_count(sessions, progress, today) -> int:
+    """Questions you have seen before whose review day has come."""
+    due = 0
+    for li, si, ii in quiz_pool(sessions, "a"):
+        it = sessions[li]["data"]["sections"][si]["items"][ii]
+        rec = progress.get(qid_of(it))
+        if rec and rec.get("due", today) <= today:
+            due += 1
+    return due
+
+
+async def send_review_reminders(bot, now=None):
+    """Evening message to users who turned it on AND have questions due."""
+    now = now or _now_cairo()
+    if not REVIEW_HOUR <= now.hour < REVIEW_LAST_HOUR:
+        return 0
+    today = now.strftime("%Y-%m-%d")
+    marks, sent = [], 0
+    for uid, rec in list(reviews_load().items()):
+        if rec.get("last_sent") == today:
+            continue
+        marks.append(uid)
+        due = due_count(sess_load(uid), progress_load(uid), today)
+        if not due:
+            continue
+        try:
+            await bot.send_message(
+                chat_id=int(uid),
+                text=f"Review time: {due} question(s) are due for review "
+                     "today.\nStart with /quiz (due and weak ones come up "
+                     "most). /review off to stop these messages.")
+            sent += 1
+        except Exception as e:
+            logger.warning("Review reminder to %s failed: %s", uid, e)
+    if marks:
+        fresh = reviews_load()      # /review may have changed it meanwhile
+        for uid in marks:
+            if uid in fresh:
+                fresh[uid]["last_sent"] = today
+        _json_save(_reviews_path(), fresh)
+    return sent
+
+
+# ---- /progress
+def lecture_stats(sessions, progress):
+    """[(lecture number, title, total, known, weak, new)]"""
+    out = []
+    for n, lec in enumerate(sessions, start=1):
+        d = lec.get("data", {})
+        title = d.get("title") or lec.get("name", "")
+        total = known = weak = new = 0
+        for sec in d.get("sections", []):
+            for it in sec.get("items", []):
+                rec = progress.get(qid_of(it))
+                total += 1
+                if not rec:
+                    new += 1
+                elif rec.get("box", 1) >= 4:
+                    known += 1
+                elif rec.get("box", 1) <= 2:
+                    weak += 1
+        out.append((n, title, total, known, weak, new))
+    return out
+
+
+def progress_text(sessions, progress) -> str:
+    rows = [r for r in lecture_stats(sessions, progress) if r[2]]
+    if not rows:
+        return "No questions yet. Send lecture PDFs first."
+
+    def pct(r):
+        return round(100 * r[3] / r[2])
+
+    total = sum(r[2] for r in rows)
+    known = sum(r[3] for r in rows)
+    weak = sum(r[4] for r in rows)
+    new = sum(r[5] for r in rows)
+    lines = [f"Your progress: {round(100 * known / total)}% known "
+             f"({known} of {total} questions)",
+             f"Weak: {weak} | Not seen yet: {new}\n"]
+    first = sorted((r for r in rows if pct(r) < 100),
+                   key=lambda r: (pct(r), -r[4]))[:3]
+    if first:
+        lines.append("Study first:")
+        for r in first:
+            lines.append(f"{r[0]}- {r[1]}: {pct(r)}% known, {r[4]} weak, "
+                         f"{r[5]} not seen")
+        lines.append("")
+    lines.append("All lectures:")
+    for r in rows:
+        lines.append(f"{r[0]}- {r[1]}: {pct(r)}% ({r[3]}/{r[2]})")
+    lines.append("\nKnown = you answered it right several times in a row "
+                 "in /quiz or /exam.")
+    return "\n".join(lines)
+
+
+# ---- /status (owner)
+def _dir_size(path) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _ago(seconds) -> str:
+    m = int(seconds // 60)
+    if m < 1:
+        return "just now"
+    return f"{m} min ago" if m < 90 else f"{m // 60} h ago"
+
+
+def status_report(jobs) -> str:
+    base = _store_dir()
+    users = lectures = 0
+    for f in os.listdir(base):
+        if re.fullmatch(r"session_\d+\.json", f):
+            data = _json_load(os.path.join(base, f), [])
+            if isinstance(data, list) and data:
+                users += 1
+                lectures += len(data)
+    if _backup_chat() is None:
+        backup = "NOT configured (set BACKUP_CHAT_ID)"
+    elif _BK["restore_failed"]:
+        backup = "PAUSED: restore failed at start"
+    elif _BK["ok_t"]:
+        backup = "last OK " + _ago(time.time() - _BK["ok_t"])
+    else:
+        backup = "none sent yet since the bot started"
+    return (f"Users with lectures: {users}\n"
+            f"Lectures saved: {lectures}\n"
+            f"Data folder: {_dir_size(base) / 1048576:.1f} MB\n"
+            f"Queue: {jobs['running']} running, {jobs['waiting']} waiting\n"
+            f"Backup: {backup}\n"
+            f"Plans: {len(plans_load())} | "
+            f"Review reminders: {len(reviews_load())}\n\n"
+            + stats_text())
+
+
 # ------------------------------------------------ backup (survive wipes)
 # Layer 1 (automatic): a zip of the whole data folder is sent to a private
 #   Telegram group and pinned. If the host wipes the disk, the bot restores
@@ -1396,7 +1631,8 @@ BACKUP_MAX_BYTES = 19 * 1024 * 1024   # bots can only DOWNLOAD up to 20 MB
 BACKUP_MIN_GAP = 600                  # seconds between automatic backups
 USER_ZIP_MAX = 15 * 1024 * 1024
 _HASH_JSON = re.compile(r"^[0-9a-f]{40}\.json$")   # Gemini cache files
-_BK = {"sig": None, "t": 0.0, "last_msg": None, "restore_failed": False}
+_BK = {"sig": None, "t": 0.0, "last_msg": None, "restore_failed": False,
+       "ok_t": 0.0}
 
 
 def _bk_lock():
@@ -1511,7 +1747,8 @@ async def backup_now(bot, force=False, min_gap=BACKUP_MIN_GAP) -> str:
                         await bot.unpin_chat_message(chat, message_id=old)
                     except Exception:
                         pass
-                _BK.update(sig=sig, t=time.time(), last_msg=msg.message_id)
+                _BK.update(sig=sig, t=time.time(), last_msg=msg.message_id,
+                           ok_t=time.time())
                 logger.info("Backup sent (%s KB)", len(data) // 1024)
                 return "ok"
             except Exception as e:
@@ -1687,6 +1924,10 @@ HELP = (
     "/weak - PDF of what you keep forgetting\n"
     "/exam 5 - mock exam, answer by text or voice, I grade it\n"
     "/ask your question - answer from your lectures only\n"
+    "/missed question - an exam question you got: answered from your "
+    "lectures and saved\n"
+    "/progress - how much you know in each lecture\n"
+    "/review on - evening reminder when questions are due\n"
     "/anki - flashcards file for Anki\n\n"
     "Planning:\n"
     "/plan 20/12 - study schedule + daily reminder (/plan_off)\n\n"
@@ -1718,6 +1959,22 @@ def run_bot():
                        "outside the host.")
     _start_optional_health_server()
     job_lock = asyncio.Semaphore(1)  # one lecture at a time
+    jobs = {"waiting": 0, "running": 0}
+
+    @asynccontextmanager
+    async def slot():
+        """Same as job_lock, but counts who is waiting (for /status)."""
+        jobs["waiting"] += 1
+        try:
+            await job_lock.acquire()
+        finally:
+            jobs["waiting"] -= 1
+        jobs["running"] += 1
+        try:
+            yield
+        finally:
+            jobs["running"] -= 1
+            job_lock.release()
 
     def _match(user, ids, names) -> bool:
         name = (user.username or "").lower()
@@ -1809,6 +2066,79 @@ def run_bot():
         lines += [f"  @{n}" for n in sorted(rt_names)]
         lines += [f"  {i}" for i in sorted(rt_ids)]
         await u.message.reply_text("\n".join(lines))
+
+    # ------------------------------------------- missed / progress / review
+    async def missed(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        question = " ".join(c.args or []).strip()[:500]
+        if not question:
+            return await u.message.reply_text(
+                "Send the exam question you got, e.g.\n"
+                "/missed discuss the virulence factors of N. meningitidis\n"
+                "I answer it from your lectures and save it in your "
+                "collection.")
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        if not ai_take(u):
+            return await u.message.reply_text(AI_LIMIT_MSG)
+        msg = await u.message.reply_text("Searching your lectures...")
+        hits = retrieve(sessions, question)
+        try:
+            async with slot():
+                res = await asyncio.to_thread(missed_gemini, question, hits)
+        except Exception as err:
+            ai_refund(u)
+            logger.exception("Missed failed")
+            return await msg.edit_text(f"Failed: {str(err)[:300]}")
+        await msg.delete()
+        if not res["covered"]:
+            return await u.message.reply_text(
+                "This is not covered in your lectures, so I did not save "
+                "it.")
+        count = missed_add(uid, question, res["a"])
+        text = f"Question:\n{question}\n\nAnswer:\n{res['a']}\n\n"
+        text += (f"Saved in '{MISSED_NAME}' ({count} question(s) there). "
+                 "It also appears in /quiz_star and /last_hour."
+                 if count > 0 else
+                 f"Your collection is full ({MAX_LECTURES}), so it was "
+                 "not saved. Use /remove N first.")
+        for part in split_message(text):
+            await u.message.reply_text(part)
+        if count > 0:
+            await backup_now(c.bot, min_gap=30)
+
+    async def progress_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        sessions = sess_load(uid)
+        if not sessions:
+            return await u.message.reply_text(
+                "Your collection is empty. Send lecture PDFs first.")
+        text = progress_text(sessions, progress_load(uid))
+        for part in split_message(text):
+            await u.message.reply_text(part)
+
+    async def review_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        uid = u.effective_user.id
+        arg = c.args[0].lower() if c.args else ""
+        if arg in ("on", "off"):
+            review_set(uid, arg == "on")
+            return await u.message.reply_text(
+                "Review reminder is ON. Every evening (about 5 pm Cairo "
+                "time) I will message you, only on days when you have "
+                "questions due. /review off to stop." if arg == "on" else
+                "Review reminder is OFF.")
+        on = str(uid) in reviews_load()
+        await u.message.reply_text(
+            f"Review reminder is {'ON' if on else 'OFF'}. "
+            "Use /review on or /review off.")
+
+    async def status_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not await owner_only(u):
+            return
+        text = await asyncio.to_thread(status_report, jobs)
+        await u.message.reply_text(text)
 
     # ----------------------------------------------------------- backups
     async def backup_all(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -2118,7 +2448,7 @@ def run_bot():
             return await u.message.reply_text(AI_LIMIT_MSG)
         msg = await u.message.reply_text("Grading your answers...")
         try:
-            async with job_lock:
+            async with slot():
                 grades = await asyncio.to_thread(
                     grade_exam, exm["items"], exm["answers"])
         except Exception as err:
@@ -2164,7 +2494,7 @@ def run_bot():
         msg = await u.message.reply_text("Searching your lectures...")
         hits = retrieve(sessions, question)
         try:
-            async with job_lock:
+            async with slot():
                 answer = await asyncio.to_thread(ask_gemini, question, hits)
         except Exception as err:
             ai_refund(u)
@@ -2267,172 +2597,4 @@ def run_bot():
         code = share_create(uid, idx or None)
         if not code:
             return await u.message.reply_text(
-                "Nothing to share. Send lecture PDFs first, or check the "
-                "numbers in /list.")
-        await u.message.reply_text(
-            f"Share code: {code}\n\nYour friend sends:  /join {code}\n\n"
-            f"Valid for {SHARE_DAYS} days. Anyone with the code gets a copy "
-            "of these lectures' questions. Tip: /share 1 3 shares only "
-            "lectures 1 and 3.")
-
-    async def join(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if not c.args:
-            return await u.message.reply_text("Usage: /join CODE")
-        added, skipped, err = share_join(u.effective_user.id, c.args[0])
-        if err:
-            return await u.message.reply_text(err)
-        await u.message.reply_text(
-            f"Added {added} lecture(s)"
-            + (f", skipped {skipped} you already have" if skipped else "")
-            + ".\n/list to see them, /merge for one PDF.")
-
-    # ----------------------------------------------------------- main job
-    async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        doc = u.message.document
-        name = (doc.file_name or "") if doc else ""
-        if doc and name.lower().endswith(".zip"):
-            return await on_zip(u, c, doc)      # /restore flow
-        if not doc or not name.lower().endswith(".pdf"):
-            return await u.message.reply_text("Please send a PDF file.")
-        if (doc.file_size or 0) > MAX_FILE_MB * 1024 * 1024:
-            return await u.message.reply_text(
-                f"File is larger than {MAX_FILE_MB} MB. Please compress it "
-                "or split it into parts.")
-
-        # daily limit for users who are not unlimited
-        uid = u.effective_user.id
-        vip = is_vip(u)
-        left_note = ""
-        if not vip:
-            ok, left = quota_take(uid)
-            if not ok:
-                return await u.message.reply_text(
-                    f"You have used your {_daily_limit()} free tries for "
-                    "today. They reset at midnight (Cairo time). "
-                    "Please try again tomorrow.")
-            left_note = f"\n(Tries left today: {left})"
-
-        queued = job_lock.locked()
-        msg = await u.message.reply_text(
-            ("Another file is being processed, you are in the queue..."
-             if queued else "Working on it...") + left_note)
-        loop = asyncio.get_running_loop()
-
-        async def _edit(text):
-            try:
-                await msg.edit_text(text)
-            except Exception:
-                pass
-
-        def status(text):  # called from the worker thread
-            asyncio.run_coroutine_threadsafe(_edit(text), loop)
-
-        src = f"/tmp/{doc.file_unique_id}.pdf"
-        out = f"/tmp/{doc.file_unique_id}_essay.pdf"
-        extra = u.message.caption or ""
-        redo = re.match(r"^\s*redo\b[\s:,-]*", extra, flags=re.I)
-        if redo:
-            extra = extra[redo.end():]
-        failed = False
-        saved = False
-        try:
-            async with job_lock:
-                await _edit("Downloading the file...")
-                tg_file = await doc.get_file()
-                await tg_file.download_to_drive(src)
-                await u.message.chat.send_action(ChatAction.TYPING)
-                _, data = await asyncio.to_thread(
-                    process_full, src, out, extra, status, bool(redo))
-            base = re.sub(r"\.pdf$", "", name, flags=re.I)
-            with open(out, "rb") as f:
-                await u.message.reply_document(
-                    f, filename=base + "_essay.pdf")
-            await msg.delete()
-            size = sess_add(uid, base, data)
-            stats_record(uid, True)
-            saved = size >= 0
-            if size < 0:
-                await u.message.reply_text(
-                    f"Your collection is full ({MAX_LECTURES}). "
-                    "Use /clear or /remove N to add more.")
-            else:
-                await u.message.reply_text(
-                    f"Saved. Your collection has {size} lecture(s). "
-                    "/merge gives you everything in one PDF.")
-        except Exception as ex:
-            failed = True
-            stats_record(uid, False)
-            logger.exception("Error processing PDF")
-            note = "" if vip else "\nThis try was not counted."
-            await _edit(f"Failed: {str(ex)[:400]}{note}")
-        finally:
-            if failed and not vip:
-                quota_refund(uid)
-            for p in (src, out):
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
-        if saved:
-            await backup_now(c.bot, min_gap=30)  # new lecture -> new backup
-
-    async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
-        if await _store_answer(u, c, ("text", u.message.text or "")):
-            return
-        await u.message.reply_text("Please send a PDF file.\n\n" + HELP)
-
-    async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
-        logger.error("Unhandled error: %s", context.error)
-
-    async def reminder_loop(app):
-        while True:
-            try:
-                await send_due_reminders(app.bot)
-            except Exception:
-                logger.exception("Reminder loop error")
-            try:
-                await backup_now(app.bot)   # only sends if something changed
-            except Exception:
-                logger.exception("Backup loop error")
-            await asyncio.sleep(300)
-
-    async def post_init(app):
-        # 1) if the host wiped the disk, bring the data back first
-        logger.info("Restore check: %s", await restore_if_empty(app.bot))
-        # 2) then start reminders + automatic backups
-        app.bot_data["reminders"] = asyncio.create_task(reminder_loop(app))
-
-    logger.info("Starting Telegram bot polling...")
-    app = (Application.builder().token(token).post_init(post_init)
-           .concurrent_updates(True).build())
-    commands = (
-        ("start", start), ("help", start), ("id", my_id),
-        ("models", models), ("stats", stats), ("allow", allow),
-        ("disallow", disallow), ("allowed", allowed),
-        ("backup_all", backup_all), ("backup", user_backup),
-        ("restore", user_restore),
-        ("list", list_cmd), ("remove", remove), ("clear", clear),
-        ("merge", merge), ("anki", anki), ("quiz", quiz),
-        ("quiz_star", quiz_star), ("weak", weak),
-        ("exam", exam), ("exam_star", exam_star),
-        ("exam_stop", exam_stop), ("skip", skip), ("grade", grade_cmd),
-        ("ask", ask), ("last_hour", last_hour), ("compare", compare),
-        ("plan", plan_cmd), ("plan_off", plan_off_cmd),
-        ("share", share), ("join", join),
-    )
-    for cmd, fn in commands:
-        app.add_handler(CommandHandler(cmd, fn))
-    app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[ank]\|"))
-    app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
-    app.add_handler(MessageHandler(filters.VOICE, on_voice))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app.add_error_handler(on_error)
-    app.run_polling(drop_pending_updates=True)
-
-
-if __name__ == "__main__":
-    if len(sys.argv) > 1 and "--bot" not in sys.argv:
-        print(process(sys.argv[1]))
-    else:
-        run_bot()
+                "Nothing to share. Send lecture PDFs first, or check the 
