@@ -2597,4 +2597,178 @@ def run_bot():
         code = share_create(uid, idx or None)
         if not code:
             return await u.message.reply_text(
-                "Nothing to share. Send lecture PDFs first, or check the 
+                "Nothing to share. Send lecture PDFs first, or check the "
+                "numbers in /list.")
+        await u.message.reply_text(
+            f"Share code: {code}\n\nYour friend sends:  /join {code}\n\n"
+            f"Valid for {SHARE_DAYS} days. Anyone with the code gets a copy "
+            "of these lectures' questions. Tip: /share 1 3 shares only "
+            "lectures 1 and 3.")
+
+    async def join(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if not c.args:
+            return await u.message.reply_text("Usage: /join CODE")
+        added, skipped, err = share_join(u.effective_user.id, c.args[0])
+        if err:
+            return await u.message.reply_text(err)
+        await u.message.reply_text(
+            f"Added {added} lecture(s)"
+            + (f", skipped {skipped} you already have" if skipped else "")
+            + ".\n/list to see them, /merge for one PDF.")
+
+    # ----------------------------------------------------------- main job
+    async def on_pdf(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        doc = u.message.document
+        name = (doc.file_name or "") if doc else ""
+        if doc and name.lower().endswith(".zip"):
+            return await on_zip(u, c, doc)      # /restore flow
+        if not doc or not name.lower().endswith(".pdf"):
+            return await u.message.reply_text("Please send a PDF file.")
+        if (doc.file_size or 0) > MAX_FILE_MB * 1024 * 1024:
+            return await u.message.reply_text(
+                f"File is larger than {MAX_FILE_MB} MB. Please compress it "
+                "or split it into parts.")
+
+        # daily limit for users who are not unlimited
+        uid = u.effective_user.id
+        vip = is_vip(u)
+        left_note = ""
+        if not vip:
+            ok, left = quota_take(uid)
+            if not ok:
+                return await u.message.reply_text(
+                    f"You have used your {_daily_limit()} free tries for "
+                    "today. They reset at midnight (Cairo time). "
+                    "Please try again tomorrow.")
+            left_note = f"\n(Tries left today: {left})"
+
+        queued = job_lock.locked()
+        msg = await u.message.reply_text(
+            ("Another file is being processed, you are in the queue..."
+             if queued else "Working on it...") + left_note)
+        loop = asyncio.get_running_loop()
+
+        async def _edit(text):
+            try:
+                await msg.edit_text(text)
+            except Exception:
+                pass
+
+        def status(text):  # called from the worker thread
+            asyncio.run_coroutine_threadsafe(_edit(text), loop)
+
+        src = f"/tmp/{doc.file_unique_id}.pdf"
+        out = f"/tmp/{doc.file_unique_id}_essay.pdf"
+        extra = u.message.caption or ""
+        redo = re.match(r"^\s*redo\b[\s:,-]*", extra, flags=re.I)
+        if redo:
+            extra = extra[redo.end():]
+        failed = False
+        saved = False
+        try:
+            async with slot():
+                await _edit("Downloading the file...")
+                tg_file = await doc.get_file()
+                await tg_file.download_to_drive(src)
+                await u.message.chat.send_action(ChatAction.TYPING)
+                _, data = await asyncio.to_thread(
+                    process_full, src, out, extra, status, bool(redo))
+            base = re.sub(r"\.pdf$", "", name, flags=re.I)
+            with open(out, "rb") as f:
+                await u.message.reply_document(
+                    f, filename=base + "_essay.pdf")
+            await msg.delete()
+            size = sess_add(uid, base, data)
+            stats_record(uid, True)
+            saved = size >= 0
+            if size < 0:
+                await u.message.reply_text(
+                    f"Your collection is full ({MAX_LECTURES}). "
+                    "Use /clear or /remove N to add more.")
+            else:
+                await u.message.reply_text(
+                    f"Saved. Your collection has {size} lecture(s). "
+                    "/merge gives you everything in one PDF.")
+        except Exception as ex:
+            failed = True
+            stats_record(uid, False)
+            logger.exception("Error processing PDF")
+            note = "" if vip else "\nThis try was not counted."
+            await _edit(f"Failed: {str(ex)[:400]}{note}")
+        finally:
+            if failed and not vip:
+                quota_refund(uid)
+            for p in (src, out):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        if saved:
+            await backup_now(c.bot, min_gap=30)  # new lecture -> new backup
+
+    async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        if await _store_answer(u, c, ("text", u.message.text or "")):
+            return
+        await u.message.reply_text("Please send a PDF file.\n\n" + HELP)
+
+    async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+        logger.error("Unhandled error: %s", context.error)
+
+    async def reminder_loop(app):
+        while True:
+            try:
+                await send_due_reminders(app.bot)
+            except Exception:
+                logger.exception("Reminder loop error")
+            try:
+                await send_review_reminders(app.bot)
+            except Exception:
+                logger.exception("Review reminder error")
+            try:
+                await backup_now(app.bot)   # only sends if something changed
+            except Exception:
+                logger.exception("Backup loop error")
+            await asyncio.sleep(300)
+
+    async def post_init(app):
+        # 1) if the host wiped the disk, bring the data back first
+        logger.info("Restore check: %s", await restore_if_empty(app.bot))
+        # 2) then start reminders + automatic backups
+        app.bot_data["reminders"] = asyncio.create_task(reminder_loop(app))
+
+    logger.info("Starting Telegram bot polling...")
+    app = (Application.builder().token(token).post_init(post_init)
+           .concurrent_updates(True).build())
+    commands = (
+        ("start", start), ("help", start), ("id", my_id),
+        ("models", models), ("stats", stats), ("allow", allow),
+        ("disallow", disallow), ("allowed", allowed),
+        ("backup_all", backup_all), ("backup", user_backup),
+        ("restore", user_restore),
+        ("list", list_cmd), ("remove", remove), ("clear", clear),
+        ("merge", merge), ("anki", anki), ("quiz", quiz),
+        ("quiz_star", quiz_star), ("weak", weak),
+        ("exam", exam), ("exam_star", exam_star),
+        ("exam_stop", exam_stop), ("skip", skip), ("grade", grade_cmd),
+        ("ask", ask), ("last_hour", last_hour), ("compare", compare),
+        ("plan", plan_cmd), ("plan_off", plan_off_cmd),
+        ("share", share), ("join", join),
+        ("missed", missed), ("progress", progress_cmd),
+        ("review", review_cmd), ("status", status_cmd),
+    )
+    for cmd, fn in commands:
+        app.add_handler(CommandHandler(cmd, fn))
+    app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[ank]\|"))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and "--bot" not in sys.argv:
+        print(process(sys.argv[1]))
+    else:
+        run_bot()
