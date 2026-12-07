@@ -724,8 +724,8 @@ def build_compare_pdf(comps, path):
 
 
 # ------------------------------------- /comparebytables (tables per subject)
-TABLE_CHUNK_CHARS = 30000     # notes sent to Gemini per call (per subject)
-TABLE_MAX_TOKENS = 30000
+TABLE_CHUNK_CHARS = 20000     # notes sent to Gemini per call (per subject)
+TABLE_MAX_TOKENS = MAX_OUTPUT_TOKENS
 
 GROUP_PROMPT = """You classify medical-school lectures by SUBJECT (for example:
 Pathology, Histology, Anatomy, Physiology, Biochemistry, Pharmacology,
@@ -738,7 +738,10 @@ Rules:
 - Exactly one subject per lecture. Every lecture number must appear once.
 - Short English names. Lectures of the SAME subject must get the SAME exact
   name (same spelling).
-- Judge by the content, not only by the title.
+- Judge by the CONTENT (headings and questions), not only by the title.
+- Reuse a name from the list above ONLY when the lecture clearly belongs to
+  that same academic subject. A different discipline MUST get a NEW subject
+  name, even if the list above is short. Never merge different subjects.
 
 LECTURES:
 {lectures}
@@ -800,9 +803,12 @@ def _group_lectures_ai(entries, existing, status=None):
     """entries = [(number, lec)]. Returns {number: subject}."""
     lines = []
     for n, lec in entries:
-        qs = [it.get("q", "") for sec in lec.get("data", {}).get("sections", [])
-              for it in sec.get("items", [])][:3]
-        lines.append(f"{n}. {_lec_title(lec)} | e.g. " + " ; ".join(qs))
+        secs = lec.get("data", {}).get("sections", [])
+        heads = [str(sec.get("heading", "")) for sec in secs][:5]
+        qs = [it.get("q", "") for sec in secs
+              for it in sec.get("items", [])][:6]
+        lines.append(f"{n}. {_lec_title(lec)} | headings: "
+                     + " ; ".join(heads) + " | questions: " + " ; ".join(qs))
     prompt = GROUP_PROMPT.format(
         existing=", ".join(existing) if existing else "(none yet)",
         lectures="\n".join(lines))
@@ -945,10 +951,25 @@ def tables_for_subject(subject, lectures, status=None):
             continue
         if status:
             status(f"{subject}: building tables (part {k}/{len(chunks)})...")
-        res = _run_models(_get_client(), [prompt], config, _parse_tables,
-                          status)
-        _cache_put(key, res)
-        tables += res["tables"]
+        try:
+            res = _run_models(_get_client(), [prompt], config, _parse_tables,
+                              status)
+            _cache_put(key, res)
+            tables += res["tables"]
+        except Exception:
+            if len(parts) < 2:
+                raise
+            logger.warning("Tables part failed, retrying lecture by lecture",
+                           exc_info=True)
+            for one in parts:       # smaller requests are more reliable
+                p1 = TABLES_PROMPT.format(subject=subject, notes=one)
+                k1 = hashlib.sha256(p1.encode()).hexdigest()[:40]
+                c1 = _cache_get(k1)
+                if not (c1 and c1.get("tables")):
+                    c1 = _run_models(_get_client(), [p1], config,
+                                     _parse_tables, status)
+                    _cache_put(k1, c1)
+                tables += c1["tables"]
     return tables
 
 
@@ -2581,6 +2602,7 @@ def run_bot():
         await u.message.reply_text("\n".join(lines))
 
     # ------------------------------------------- missed / progress / review
+    # ------------------------------------------- missed / progress / review
     async def missed(u: Update, c: ContextTypes.DEFAULT_TYPE):
         uid = u.effective_user.id
         question = " ".join(c.args or []).strip()[:500]
@@ -2717,7 +2739,9 @@ def run_bot():
         for i, lec in enumerate(sessions, start=1):
             n = count_questions([lec])
             title = lec.get("data", {}).get("title") or lec.get("name")
-            lines.append(f"{i}- {title} ({n} questions)")
+            subj = str(lec.get("subject") or "").strip()
+            lines.append(f"{i}- {title} ({n} questions)"
+                         + (f" [{subj}]" if subj else ""))
         lines.append(f"\nTotal: {count_questions(sessions)} questions.")
         lines.append("/merge to get one PDF.   /remove N to delete one.")
         await u.message.reply_text("\n".join(lines))
@@ -3192,17 +3216,49 @@ def run_bot():
 
     async def compare(u: Update, c: ContextTypes.DEFAULT_TYPE):
         uid = u.effective_user.id
-        comps = collect_comparisons(sess_load(uid))
-        if not comps:
+        sessions = sess_load(uid)
+        if not collect_comparisons(sessions):
             return await u.message.reply_text(
                 "No comparison questions found in your collection.")
+        # only lectures without a subject need one (small AI call)
+        need_ai = any(not str(l.get("subject") or "").strip()
+                      for l in sessions if l.get("name") != MISSED_NAME)
+        took = False
+        if need_ai:
+            if not ai_take(u):
+                return await u.message.reply_text(AI_LIMIT_MSG)
+            took = True
+            await u.message.reply_text("Sorting your lectures by subject...")
+        sent, summary = 0, []
         out = f"/tmp/compare_{uid}.pdf"
         try:
-            await asyncio.to_thread(build_compare_pdf, comps, out)
-            with open(out, "rb") as f:
-                await u.message.reply_document(
-                    f, filename="Comparison_Sheet.pdf",
-                    caption=f"{len(comps)} comparisons")
+            groups = await asyncio.to_thread(group_by_subject, uid, None)
+            fresh = sess_load(uid)
+            for name, idxs in groups.items():
+                comps = collect_comparisons(
+                    [fresh[i] for i in idxs if i < len(fresh)])
+                if not comps:
+                    continue
+                await asyncio.to_thread(build_compare_pdf, comps, out)
+                fname = re.sub(r"[^\w\-]+", "_", name).strip("_") or "Subject"
+                with open(out, "rb") as f:
+                    await u.message.reply_document(
+                        f, filename=f"Comparison_{fname}.pdf",
+                        caption=f"{name}: {len(comps)} comparisons")
+                sent += 1
+                summary.append(f"{name}: lectures "
+                               + ", ".join(str(i + 1) for i in idxs))
+            if not sent:
+                return await u.message.reply_text(
+                    "No comparison questions found in your collection.")
+            await u.message.reply_text(
+                "\n".join(summary) + "\nWrong subject? /subject 5 6 "
+                "Biology, then /compare again.")
+        except Exception as ex:
+            if took and not sent:
+                ai_refund(u)
+            logger.exception("compare failed")
+            await u.message.reply_text(f"Failed: {str(ex)[:300]}")
         finally:
             if os.path.exists(out):
                 os.remove(out)
@@ -3215,6 +3271,11 @@ def run_bot():
             return await u.message.reply_text(
                 "Your collection is empty. Send lecture PDFs first.")
         args = list(c.args or [])
+        if args and args[0].lower() == "auto":
+            sess_set_subjects(uid, {l.get("name"): "" for l in sessions})
+            return await u.message.reply_text(
+                "All subjects cleared. The next /compare or /comparebytables "
+                "will detect them again.")
         nums = []
         while args and args[0].isdigit():
             nums.append(int(args.pop(0)))
@@ -3225,6 +3286,7 @@ def run_bot():
                 lines.append(f"{i}- {_lec_title(lec)}  [{lec.get('subject') or 'not set'}]")
             lines.append("\nSet it:  /subject 1 2 3 Pathology\n"
                          "Clear it:  /subject 1 2 3 -\n"
+                         "Detect everything again:  /subject auto\n"
                          "(Lectures without a subject are detected "
                          "automatically by /comparebytables.)")
             text = "\n".join(lines)
@@ -3302,12 +3364,15 @@ def run_bot():
                         if os.path.exists(out):
                             os.remove(out)
             if sent:
-                note = ""
+                note = "\n".join(
+                    f"{k}: lectures " + ", ".join(str(i + 1) for i in v)
+                    for k, v in groups.items())
+                note += ("\nWrong subject? /subject 5 6 Biology, then "
+                         "/comparebytables again.")
                 if failed:
-                    note = "\nFailed:\n" + "\n".join(failed)
+                    note += "\nFailed:\n" + "\n".join(failed)
                 await msg.delete()
-                if note:
-                    await u.message.reply_text(note.strip())
+                await u.message.reply_text(note.strip())
             else:
                 ai_refund(u)
                 await _edit("Failed.\n" + "\n".join(failed)[:400])
