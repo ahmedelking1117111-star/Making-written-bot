@@ -49,6 +49,7 @@ from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
+from reportlab.platypus.flowables import Flowable
 from reportlab.platypus import (BaseDocTemplate, Frame, KeepTogether,
                                 NextPageTemplate, PageBreak, PageTemplate,
                                 Paragraph, Spacer, Table, TableStyle)
@@ -494,7 +495,7 @@ def _q_para(n, it, S):
     return Paragraph(f"{n}- {star}{_fmt(it.get('q', ''))}", S["q"])
 
 
-def _a_para(it, S):
+def _a_para(it, S, extra=""):
     page = it.get("page")
     ref = ""
     if page:
@@ -506,7 +507,7 @@ def _a_para(it, S):
         more = ('<br/><font name="Helvetica" size="8.5" '
                 'color="#666666">Also asked as: '
                 + " | ".join(_fmt(a) for a in alts) + "</font>")
-    return Paragraph(_fmt(it.get("a", "")) + ref + more, S["a"])
+    return Paragraph(_fmt(it.get("a", "")) + ref + more + extra, S["a"])
 
 
 def _cards_flowables(head, mn_list, kp, S, width):
@@ -637,6 +638,282 @@ def build_pdf_multi(datasets, out_path, doc_title=None):
             story += [NextPageTemplate("main"), PageBreak()]
 
     doc.build(story)
+
+
+# ------------------------------------------------ study summary (/merge)
+REVIEW_BOXES = (' <font name="Courier" size="9" color="#8A94A8">'
+                "[&nbsp;]&nbsp;&nbsp;[&nbsp;]&nbsp;&nbsp;[&nbsp;]</font>")
+WEAK_TAG = ('<span backColor="#E00000" color="#FFFFFF"> WEAK </span> ')
+MIN_PER_QUESTION = 0.75       # first-pass reading + recall, rough estimate
+
+
+class _Mark(Flowable):
+    """Invisible: PDF bookmark (sidebar outline) + link target."""
+
+    def __init__(self, key, title, level=0):
+        super().__init__()
+        self.key, self.title, self.level = key, _clean(title)[:80], level
+        self.width = self.height = 0
+
+    def wrap(self, aw, ah):
+        return (0, 0)
+
+    def draw(self):
+        self.canv.bookmarkPage(self.key)
+        self.canv.addOutlineEntry(self.title, self.key, self.level, closed=0)
+
+
+def _mins(n_questions):
+    m = max(1, int(round(n_questions * MIN_PER_QUESTION)))
+    return f"{m} min" if m < 60 else f"{m // 60}h {m % 60:02d}m"
+
+
+def _lec_items(d):
+    for sec in d.get("sections", []):
+        for it in sec.get("items", []):
+            yield it
+
+
+def build_study_summary_pdf(lectures, out_path, progress=None, title=None):
+    """Study-oriented summary. Every question is still printed (nothing is
+    removed) but the file is organised around how memory works:
+    weak spots and high-yield first, a big-picture box before each lecture,
+    active-recall boxes, a spaced-review tracker and a rapid-recall list."""
+    progress = progress or {}
+    S = _styles()
+    title = _clean(title or "Study Summary")
+    doc = _make_doc(out_path, title)
+    pw = A4[0] - 2 * 1.6 * cm
+    lw = landscape(A4)[0] - 2 * 1.6 * cm
+
+    def is_weak(it):
+        rec = progress.get(qid_of(it))
+        return bool(rec and rec.get("seen", 0) > 0 and rec.get("box", 1) <= 2)
+
+    datas = [lec.get("data", {}) for lec in lectures]
+    names = [str(d.get("title") or lec.get("name") or f"Lecture {i + 1}")
+             for i, (d, lec) in enumerate(zip(datas, lectures))]
+    nq = [sum(1 for _ in _lec_items(d)) for d in datas]
+    nstar = [sum(1 for it in _lec_items(d) if it.get("star")) for d in datas]
+    nweak = [sum(1 for it in _lec_items(d) if is_weak(it)) for d in datas]
+    total_q, total_star, total_weak = sum(nq), sum(nstar), sum(nweak)
+
+    P = ParagraphStyle
+    big = P("big", parent=S["title"], leading=26, spaceAfter=4)
+    h2 = P("h2", fontName="Helvetica-Bold", fontSize=13, leading=16,
+           textColor=NAVY, spaceBefore=12, spaceAfter=5)
+    step = P("step", fontName="Helvetica", fontSize=10.5, leading=14.5,
+             leftIndent=16, firstLineIndent=-16, spaceAfter=4)
+    meta = P("meta", fontName="Helvetica", fontSize=9, leading=12,
+             textColor=colors.HexColor("#5A6478"), spaceAfter=4)
+    th = P("th", fontName="Helvetica-Bold", fontSize=9.5, leading=11,
+           textColor=colors.white, alignment=TA_CENTER)
+    tcen = P("tcen", fontName="Helvetica", fontSize=10, leading=12,
+             alignment=TA_CENTER)
+    tl = P("tl", fontName="Helvetica", fontSize=10, leading=12)
+    box = P("box", fontName="Courier", fontSize=10, leading=13,
+            alignment=TA_CENTER, textColor=colors.HexColor("#8A94A8"))
+    rq = P("rq", fontName="Helvetica", fontSize=10.5, leading=14.5,
+           leftIndent=14, firstLineIndent=-14, spaceAfter=3)
+    banner_s = P("bn", fontName="Helvetica-Bold", fontSize=15, leading=19,
+                 textColor=colors.white)
+
+    def lecture_banner(i):
+        meta_line = (f"{nq[i]} questions &nbsp;|&nbsp; "
+                     f"{nstar[i]} high-yield &nbsp;|&nbsp; "
+                     f"about {_mins(nq[i])}")
+        if nweak[i]:
+            meta_line += f" &nbsp;|&nbsp; {nweak[i]} weak"
+        t = Table([[Paragraph(
+            f"{i + 1}- {_fmt(names[i])}", banner_s)],
+            [Paragraph(f'<font color="#DDE6F5" size="9">{meta_line}'
+                       '</font>', P("bm", fontName="Helvetica", fontSize=9,
+                                    leading=12))]], colWidths=[pw])
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), NAVY),
+            ("TOPPADDING", (0, 0), (-1, 0), 8),
+            ("BOTTOMPADDING", (0, 1), (-1, 1), 8),
+            ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ]))
+        return t
+
+    story = [_Mark("cover", "Cover and how to use", 0)]
+
+    # ------------------------------------------------------------ cover
+    story += [Paragraph(_fmt(title), big),
+              Paragraph(f"Made on {_today()}", meta), Spacer(1, 6)]
+    stats = Table(
+        [[Paragraph(x, th) for x in ("Lectures", "Questions", "High-yield",
+                                     "Weak spots", "First pass")],
+         [Paragraph(str(x), tcen) for x in (
+             len(lectures), total_q, total_star, total_weak,
+             _mins(total_q))]], colWidths=[pw / 5] * 5)
+    stats.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#B8C2D6")),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F3F6FC")),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story += [stats, Paragraph("How to study with this file", h2)]
+    steps = [
+        "<b>1. Recall before you read.</b> Cover the red answer, say it out "
+        "loud or write it, then check. Trying to remember is what builds "
+        "memory; re-reading does not.",
+        "<b>2. Be honest with the boxes.</b> Tick a box (three passes per "
+        "question) only when you answered without looking. A miss stays "
+        "unticked and goes to the top of your next session.",
+        "<b>3. Space your reviews.</b> Day 1, Day 3, Day 7, Day 21. Tick "
+        "the day boxes in the contents table. Short and repeated beats one "
+        "long night.",
+        "<b>4. Work in blocks.</b> 25 minutes of full focus, phone away, "
+        "then a 5 minute break. After 4 blocks take a longer rest.",
+        "<b>5. Priority order.</b> Part 1 (weak spots and [!] high-yield) "
+        "first, when your mind is fresh. Part 2 for the full detail. Part 3 "
+        "is the last-night rapid recall.",
+        "<b>6. Teach it back.</b> End each session by explaining one topic "
+        "in your own words to an empty room, then sleep: sleep is when the "
+        "memory is stored.",
+        "<b>7. Link and compare.</b> Use the mnemonic cards and the "
+        "/comparebytables sheets for similar diseases or structures; "
+        "confusing look-alikes is the most common exam mistake.",
+    ]
+    story += [Paragraph(x, step) for x in steps]
+    story.append(Paragraph(
+        "<font color='#F5A800'>[!]</font> = stressed by the doctor &nbsp; "
+        + WEAK_TAG + "= you missed it in /quiz or /exam &nbsp; [p.N] = page "
+        'in the lecture file &nbsp; [&nbsp;] [&nbsp;] [&nbsp;] = '
+        "your three review passes", meta))
+
+    # --------------------------------------------------------- contents
+    story += [PageBreak(), _Mark("contents", "Contents and review tracker", 0),
+              Paragraph("Contents and review tracker", S["sec"])]
+    cw = [22, 196, 34, 36, 46] + [34] * 4
+    scale = pw / sum(cw)
+    cw = [c * scale for c in cw]
+    rows = [[Paragraph(x, th) for x in
+             ("#", "Lecture", "Q", "[!]", "Time", "Day 1", "Day 3",
+              "Day 7", "Day 21")]]
+    for i in range(len(lectures)):
+        rows.append([
+            Paragraph(str(i + 1), tcen),
+            Paragraph(f'<a href="#lec{i + 1}" color="#0B5394">'
+                      f"{_fmt(names[i])}</a>", tl),
+            Paragraph(str(nq[i]), tcen), Paragraph(str(nstar[i]), tcen),
+            Paragraph(_mins(nq[i]), tcen)] + [Paragraph("[&nbsp;]", box)] * 4)
+    ct = Table(rows, colWidths=cw, repeatRows=1)
+    ct.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#B8C2D6")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+         [colors.white, colors.HexColor("#F3F6FC")]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    story.append(ct)
+
+    # ------------------------------------------------- part 1: priorities
+    def priority_block(label, pick, skip=None):
+        out = []
+        for i, d in enumerate(datas):
+            items = [it for it in _lec_items(d) if pick(it)
+                     and not (skip and skip(it))]
+            if not items:
+                continue
+            out.append(Paragraph(
+                f'<a href="#lec{i + 1}" color="#0B5394">{i + 1}- '
+                f"{_fmt(names[i])}</a>", h2))
+            for n, it in enumerate(items, start=1):
+                out.append(KeepTogether([
+                    _q_para(n, it, S),
+                    _a_para(it, S, REVIEW_BOXES)]))
+        if out:
+            out.insert(0, Paragraph(label, S["sec"]))
+        return out
+
+    weak_block = priority_block("1A - Your weak spots (do these first)",
+                                is_weak) if total_weak else []
+    star_block = priority_block(
+        "1B - High-yield: stressed by the doctor", lambda it: it.get("star"),
+        skip=is_weak)
+    if weak_block or star_block:
+        story += [PageBreak(), _Mark("part1", "Part 1 - Weak spots and "
+                                     "high-yield", 0),
+                  Paragraph("Part 1 - Start here", big),
+                  Paragraph("The questions most worth your time. Finish "
+                            "this part before Part 2.", meta)]
+        story += weak_block + star_block
+
+    # ------------------------------------------------- part 2: full text
+    story += [NextPageTemplate("main"), PageBreak(),
+              _Mark("part2", "Part 2 - Full summary", 0),
+              Paragraph("Part 2 - Full summary by lecture", big),
+              Paragraph("Everything in your collection, in lecture order.",
+                        meta)]
+    for i, d in enumerate(datas):
+        story += [_Mark(f"lec{i + 1}", f"{i + 1}- {names[i]}", 1),
+                  lecture_banner(i), Spacer(1, 6)]
+        kp = d.get("key_points", [])[:MAX_KEY_POINTS]
+        if kp:
+            kbox = Table(
+                [[Paragraph("<b>Big picture first</b> (read this, then "
+                            "recall the details below)", S["kp"])]] +
+                [[Paragraph("&bull; " + _fmt(k), S["kp"])] for k in kp],
+                colWidths=[pw])
+            kbox.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EAF1FB")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#9DB4D8")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]))
+            story += [kbox, Spacer(1, 4)]
+        for si, sec in enumerate(d.get("sections", [])):
+            letter = chr(65 + si) if si < 26 else str(si + 1)
+            story.append(Paragraph(
+                f"{letter}- {_fmt(sec.get('heading', ''))}", S["sec"]))
+            for n, it in enumerate(sec.get("items", []), start=1):
+                q = _q_para(n, it, S)
+                if is_weak(it):
+                    q = Paragraph(f"{n}- {WEAK_TAG}"
+                                  f"{STAR if it.get('star') else ''}"
+                                  f"{_fmt(it.get('q', ''))}", S["q"])
+                story.append(KeepTogether(
+                    [q, _a_para(it, S, REVIEW_BOXES)]))
+        mn = d.get("mnemonics", [])[:MAX_MNEMONICS]
+        if mn:
+            short = _fmt(names[i][:35])
+            story += [NextPageTemplate("slide"), PageBreak()]
+            story += _cards_flowables(f"Memory tricks - {short}", mn, [],
+                                      S, lw)
+        story += [NextPageTemplate("main"), PageBreak()]
+
+    # ------------------------------------------- part 3: rapid recall
+    pool = []
+    for i, d in enumerate(datas):
+        its = [it for it in _lec_items(d) if it.get("star") or is_weak(it)]
+        if its:
+            pool.append((i, its))
+    if pool:
+        story += [_Mark("part3", "Part 3 - Rapid recall", 0),
+                  Paragraph("Part 3 - Rapid recall (questions only)",
+                            big),
+                  Paragraph("Last-night check. Answer each one out loud in "
+                            "10 seconds. Anything you hesitate on, find it "
+                            "in Part 2 by lecture number.", meta)]
+        for i, its in pool:
+            story.append(Paragraph(
+                f'<a href="#lec{i + 1}" color="#0B5394">{i + 1}- '
+                f"{_fmt(names[i])}</a>", h2))
+            for it in its:
+                tag = WEAK_TAG if is_weak(it) else (
+                    STAR if it.get("star") else "")
+                story.append(Paragraph(
+                    f'&bull; {tag}{_fmt(it.get("q", ""))}', rq))
+    elif story and isinstance(story[-1], PageBreak):
+        story.pop()
+    doc.build(story)
+    return {"lectures": len(lectures), "questions": total_q,
+            "star": total_star, "weak": total_weak}
 
 
 def build_pdf(data: dict, out_path: str):
@@ -1306,14 +1583,47 @@ def count_questions(sessions) -> int:
 
 
 # ---- quiz helpers
+# Subjects that get their own buttons under /list. A subject counts as
+# medical when one of its words starts with one of these stems.
+# Add more stems here if a subject of yours is missing its buttons.
+MEDICAL_STEMS = (
+    "anatom", "histolog", "embryolog", "physiolog", "biochem", "patholog",
+    "microbiolog", "parasitolog", "pharmacolog", "immunolog", "forensic",
+    "toxicolog", "community", "epidemiolog", "public", "medicine", "medical",
+    "surger", "surgical", "pediatric", "paediatric", "obstetric",
+    "gynecolog", "gynaecolog", "ophthalmolog", "dermatolog", "psychiatr",
+    "neurolog", "neuroscien", "radiolog", "hematolog", "haematolog",
+    "cardiolog", "genetic", "anesthe", "anaesthe", "orthop", "urolog",
+    "nephrolog", "endocrin", "gastro", "pulmon", "oncolog", "rheumat",
+    "emergency", "biophysic", "virolog", "bacteriolog", "mycolog",
+    "cytolog", "clinical", "otolaryng", "dental",
+)
+
+
+def is_medical_subject(subj) -> bool:
+    words = re.findall(r"[a-z]+", str(subj or "").lower())
+    return any(w == "ent" or w.startswith(MEDICAL_STEMS) for w in words)
+
+
+def subject_flag(subj) -> str:
+    """Short stable code for a subject, used in quiz flags / button data."""
+    key = re.sub(r"\s+", " ", str(subj or "")).strip().lower()
+    return "g" + hashlib.md5(key.encode("utf-8")).hexdigest()[:6]
+
+
 def quiz_pool(sessions, flag="a"):
-    """All (lecture, section, item) indexes. flag 's' = starred only."""
+    """All (lecture, section, item) indexes. flag 's' = starred only,
+    'l3' = lecture 3 only, 'g<code>' = one subject only."""
     pool = []
     only = None
     if isinstance(flag, str) and flag[:1] == "l" and flag[1:].isdigit():
         only = int(flag[1:]) - 1        # "l3" = lecture number 3 only
+    subj_only = (flag if isinstance(flag, str) and len(flag) == 7
+                 and flag[0] == "g" else None)
     for li, lec in enumerate(sessions):
         if only is not None and li != only:
+            continue
+        if subj_only and subject_flag(lec.get("subject")) != subj_only:
             continue
         for si, sec in enumerate(lec.get("data", {}).get("sections", [])):
             for ii, it in enumerate(sec.get("items", [])):
@@ -2430,7 +2740,7 @@ HELP = (
     "send an English essay-questions PDF with a mnemonics slide, and save "
     "it in your collection.\n\n"
     "Collection:\n"
-    "/merge - ONE PDF with all your lectures (nothing removed)\n"
+    "/merge - study summary, one PDF per subject (/merge all = one file)\n"
     "/list - your lectures   /remove N   /clear   /undo\n"
     "/rename N title - rename a lecture\n"
     "/search word - instant search in all your notes (no AI)\n"
@@ -2536,7 +2846,7 @@ def run_bot():
         rows = KEYBOARD_ROWS + (OWNER_ROWS if is_owner(u) else ())
         kb = ReplyKeyboardMarkup(
             [[KeyboardButton(label) for label, _ in row] for row in rows],
-            resize_keyboard=True, is_persistent=True)
+            resize_keyboard=True, one_time_keyboard=True)
         await u.message.reply_text(HELP, reply_markup=kb)
 
     async def my_id(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -2601,7 +2911,6 @@ def run_bot():
         lines += [f"  {i}" for i in sorted(rt_ids)]
         await u.message.reply_text("\n".join(lines))
 
-    # ------------------------------------------- missed / progress / review
     # ------------------------------------------- missed / progress / review
     async def missed(u: Update, c: ContextTypes.DEFAULT_TYPE):
         uid = u.effective_user.id
@@ -2731,20 +3040,96 @@ def run_bot():
 
     # ----------------------------------------------------------- collection
     async def list_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        """Lectures grouped by subject. Numbers stay global, so /remove N
+        and /subject N keep working exactly as before."""
         sessions = sess_load(u.effective_user.id)
         if not sessions:
             return await u.message.reply_text(
                 "Your collection is empty. Send lecture PDFs first.")
-        lines = []
+        groups, labels = {}, {}
         for i, lec in enumerate(sessions, start=1):
-            n = count_questions([lec])
-            title = lec.get("data", {}).get("title") or lec.get("name")
             subj = str(lec.get("subject") or "").strip()
-            lines.append(f"{i}- {title} ({n} questions)"
-                         + (f" [{subj}]" if subj else ""))
-        lines.append(f"\nTotal: {count_questions(sessions)} questions.")
+            if lec.get("name") == MISSED_NAME:
+                subj = "Missed questions"
+            key = _subject_key(subj) if subj else ""
+            labels.setdefault(key, subj or "No subject yet")
+            groups.setdefault(key, []).append((i, lec))
+        # subjects A-Z; "Missed questions" and "No subject yet" go last
+        def order(k):
+            if k == "":
+                return (2, "")
+            if k == _subject_key("Missed questions"):
+                return (1, k)
+            return (0, k)
+        lines = [f"\U0001F4DA {len(sessions)} lectures in "
+                 f"{len([k for k in groups if k])} subject(s) - "
+                 f"{count_questions(sessions)} questions\n"]
+        for key in sorted(groups, key=order):
+            items = groups[key]
+            n_q = count_questions([lec for _, lec in items])
+            lines.append(f"\u2501\u2501 {labels[key]} "
+                         f"({len(items)} lectures, {n_q} questions) \u2501\u2501")
+            for i, lec in items:
+                n = count_questions([lec])
+                title = lec.get("data", {}).get("title") or lec.get("name")
+                lines.append(f"{i}- {title} ({n} q)")
+            lines.append("")
+        if "" in groups:
+            lines.append("Lectures with no subject: /subject 1 2 3 Pathology "
+                         "(or /subject auto)")
         lines.append("/merge to get one PDF.   /remove N to delete one.")
-        await u.message.reply_text("\n".join(lines))
+        # one row per medical subject: quiz + Anki for that subject only
+        rows = []
+        for key in sorted(groups, key=order):
+            if key and is_medical_subject(labels[key]):
+                code = subject_flag(labels[key])
+                name = labels[key][:22]
+                rows.append([
+                    InlineKeyboardButton(f"\U0001F9E0 {name}",
+                                         callback_data=f"sq|{code}"),
+                    InlineKeyboardButton("\U0001F5C2 Anki",
+                                         callback_data=f"sa|{code}")])
+        kb = InlineKeyboardMarkup(rows) if rows else None
+        parts = split_message("\n".join(lines))
+        for k, part in enumerate(parts):
+            last = k == len(parts) - 1
+            await u.message.reply_text(part,
+                                       reply_markup=kb if last else None)
+
+    async def on_subject_btn(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        """Buttons under /list: sq|code = quiz, sa|code = Anki file."""
+        if not is_vip(u):
+            return
+        q = u.callback_query
+        await q.answer()
+        uid = q.from_user.id
+        sessions = sess_load(uid)
+        action, _, code = (q.data or "").partition("|")
+        mine = [l for l in sessions
+                if subject_flag(l.get("subject")) == code]
+        if not mine:
+            return await q.message.reply_text(
+                "This subject is empty now. Send /list again.")
+        subj = str(mine[0].get("subject") or "").strip()
+        if action == "sq":
+            text, kb = _question_view(uid, sessions, code)
+            if not text:
+                return await q.message.reply_text(
+                    "No questions in this subject yet.")
+            return await q.message.reply_text(f"[{subj}]\n\n" + text,
+                                              reply_markup=kb)
+        path = f"/tmp/anki_{uid}_{code}.csv"
+        try:
+            n = build_anki_csv(mine, path)
+            safe = re.sub(r"[^\w\-]+", "_", subj).strip("_") or "subject"
+            with open(path, "rb") as f:
+                await q.message.reply_document(
+                    f, filename=f"anki_{safe}.csv",
+                    caption=f"{subj}: {n} cards. In Anki: File > Import, "
+                            "then map columns to Front / Back / Tags.")
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
 
     async def remove(u: Update, c: ContextTypes.DEFAULT_TYPE):
         uid = u.effective_user.id
@@ -2854,19 +3239,57 @@ def run_bot():
         if not sessions:
             return await u.message.reply_text(
                 "Your collection is empty. Send lecture PDFs first.")
+        one_file = bool(c.args) and c.args[0].lower() in ("all", "one")
+        need_ai = (not one_file) and any(
+            not str(l.get("subject") or "").strip()
+            for l in sessions if l.get("name") != MISSED_NAME)
+        took = False
+        if need_ai:
+            if not ai_take(u):
+                return await u.message.reply_text(AI_LIMIT_MSG)
+            took = True
         msg = await u.message.reply_text(
-            f"Merging {len(sessions)} lectures...")
-        out = f"/tmp/merged_{uid}.pdf"
+            "Building your study summary (one PDF per subject)..."
+            if not one_file else "Building your study summary...")
+        out = f"/tmp/summary_{uid}.pdf"
+        sent, summary = 0, []
         try:
-            datasets = [lec["data"] for lec in sessions]
-            await asyncio.to_thread(build_pdf_multi, datasets, out)
-            caption = (f"{len(sessions)} lectures, "
-                       f"{count_questions(sessions)} questions")
-            with open(out, "rb") as f:
-                await u.message.reply_document(
-                    f, filename="All_Lectures_Essay.pdf", caption=caption)
+            if one_file:
+                groups = {"All lectures": list(range(len(sessions)))}
+            else:
+                groups = await asyncio.to_thread(group_by_subject, uid, None)
+            fresh = sess_load(uid)
+            prog = progress_load(uid)
+            for name, idxs in groups.items():
+                lecs = [fresh[i] for i in idxs if i < len(fresh)]
+                if not lecs:
+                    continue
+                ttl = ("Study Summary" if one_file
+                       else f"{name} - Study Summary")
+                st = await asyncio.to_thread(
+                    build_study_summary_pdf, lecs, out, prog, ttl)
+                fname = "Study_Summary" if one_file else (
+                    "Summary_" + (re.sub(r"[^\w\-]+", "_", name).strip("_")
+                                  or "Subject"))
+                with open(out, "rb") as f:
+                    await u.message.reply_document(
+                        f, filename=fname + ".pdf",
+                        caption=(f"{name}: {st['lectures']} lectures, "
+                                 f"{st['questions']} questions, "
+                                 f"{st['star']} high-yield, "
+                                 f"{st['weak']} weak"))
+                sent += 1
+                summary.append(f"{name}: lectures "
+                               + ", ".join(str(i + 1) for i in idxs))
             await msg.delete()
+            if sent and not one_file:
+                await u.message.reply_text(
+                    "\n".join(summary) + "\nWrong subject? /subject 5 6 "
+                    "Biology, then /merge again. One file for everything: "
+                    "/merge all")
         except Exception as ex:
+            if took and not sent:
+                ai_refund(u)
             logger.exception("Merge failed")
             await msg.edit_text(f"Failed: {str(ex)[:300]}")
         finally:
@@ -2913,6 +3336,13 @@ def run_bot():
                 return await u.message.reply_text(
                     "No lecture with that number. Use /list.")
             return await _send_quiz(u, f"l{n}")
+        if args:                           # /quiz Microbiology
+            code = subject_flag(" ".join(args))
+            if any(subject_flag(l.get("subject")) == code
+                   for l in sess_load(u.effective_user.id)):
+                return await _send_quiz(u, code)
+            return await u.message.reply_text(
+                "No subject with that name. Use /list to see the subjects.")
         await _send_quiz(u, "a")
 
     async def today_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -3653,6 +4083,7 @@ def run_bot():
             fn = _gated(fn)
         app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(CallbackQueryHandler(on_quiz, pattern=r"^q[ank]\|"))
+    app.add_handler(CallbackQueryHandler(on_subject_btn, pattern=r"^s[qa]\|"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pdf))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(
