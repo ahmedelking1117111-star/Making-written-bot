@@ -2,3 +2,4 @@ google-genai
 reportlab
 python-telegram-bot
 telethon
+imageio-ffmpeg
