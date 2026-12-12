@@ -3,3 +3,4 @@ reportlab
 python-telegram-bot
 telethon
 imageio-ffmpeg
+pillow
