@@ -5,3 +5,4 @@ telethon
 imageio-ffmpeg
 pillow
 ffmpeg
+edge-tts
