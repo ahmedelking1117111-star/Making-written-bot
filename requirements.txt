@@ -6,4 +6,4 @@ imageio-ffmpeg
 pillow
 ffmpeg
 edge-tts
-pypdf
+pypdf==7.4.0
