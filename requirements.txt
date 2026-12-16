@@ -6,3 +6,4 @@ imageio-ffmpeg
 pillow
 ffmpeg
 edge-tts
+pypdf
